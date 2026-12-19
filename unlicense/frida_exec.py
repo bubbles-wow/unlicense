@@ -7,7 +7,8 @@ from typing import (List, Callable, Dict, Any, Optional)
 import frida
 import frida.core
 
-from .oep_polling import TextOepWatcher, get_remote_module_base
+from .oep_polling import (TextOepWatcher, get_remote_module_base,
+                          resume_target_threads)
 from .process_control import (ProcessController, Architecture, MemoryRange,
                               QueryProcessMemoryError, ReadProcessMemoryError,
                               WriteProcessMemoryError)
@@ -136,6 +137,8 @@ class FridaProcessController(ProcessController):
 
     def terminate_process(self) -> None:
         if self._oep_watcher is not None:
+            if self._oep_watcher.suspended_tids:
+                resume_target_threads(self._oep_watcher.suspended_tids)
             self._oep_watcher.stop()
         else:
             self._frida_rpc.notify_dumping_finished()
