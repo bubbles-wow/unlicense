@@ -489,8 +489,11 @@ def _unwrap_iat(
     resolved_import_count = 0
     successive_failures = 0
     last_resolution_offset = 0
+    slot_size = process_controller.pointer_size
+    # Drop a trailing partial slot so every read/unpack sees whole slots.
+    iat_size = iat_range.size - iat_range.size % slot_size
     for current_addr, data_size in _iter_iat_pages(
-            iat_range.base, iat_range.size, process_controller.page_size):
+            iat_range.base, iat_size, process_controller.page_size):
         page_data = process_controller.read_process_memory(
             current_addr, data_size)
         for i in range(0, len(page_data), process_controller.pointer_size):
