@@ -1,6 +1,6 @@
 import logging
 import struct
-from typing import List, Tuple, Dict, Any, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from capstone import CS_ARCH_X86, CS_MODE_32, CS_MODE_64, Cs  # type: ignore
 
@@ -11,6 +11,17 @@ from .process_control import Architecture, ProcessController, MemoryRange, Query
 
 LOG = logging.getLogger(__name__)
 IAT_MAX_SUCCESSIVE_FAILURES = 2
+MIN_IAT_SLOTS = 32
+# IAT validation window size (in pointer slots) used for the 2%/75% heuristic.
+IAT_VALIDATION_SLOTS = 100
+# Largest candidate IAT run measured when deciding whether a hit is big enough.
+IAT_MAX_RUN_SLOTS = 4096
+# Chunk size used for the full scan of non-executable data sections.
+IAT_SCAN_CHUNK_SIZE = 0x100000
+IAT_POINTER_MIN_64 = 0x7ff000000000
+IAT_POINTER_MAX_64 = 0x800000000000
+IAT_POINTER_MIN_32 = 0x10000
+IAT_POINTER_MAX_32 = 0x100000000
 
 
 def fix_and_dump_pe(process_controller: ProcessController, pe_file_path: str,
@@ -78,18 +89,33 @@ def _find_iat_from_data_sections(
     Look for "good-looking" memory pages in the main module.
     """
     page_size = process_controller.page_size
+    pointer_size = process_controller.pointer_size
+    best_range: Optional[MemoryRange] = None
+    best_slots = 0
+
+    def consider(data: bytes, data_base: int, remaining_size: int,
+                 protection: str) -> None:
+        nonlocal best_range, best_slots
+        for start_offset, slot_count in _iter_iat_candidates(
+                data, exports_dict, process_controller):
+            if slot_count < MIN_IAT_SLOTS:
+                LOG.warning(
+                    "IAT candidate at %s has only %d slots (< %d), ignoring",
+                    hex(data_base + start_offset), slot_count, MIN_IAT_SLOTS)
+                continue
+            if slot_count > best_slots:
+                best_slots = slot_count
+                best_range = MemoryRange(data_base + start_offset,
+                                         remaining_size - start_offset,
+                                         protection)
+
     # Look at the beginning of PE sections
     for section_range in section_ranges:
         page_addr = image_base + section_range.base
         data = process_controller.read_process_memory(page_addr, page_size)
         LOG.debug("Looking for the IAT at (%s, %s)", hex(page_addr),
                   hex(page_size))
-        iat_start_offset = _find_iat_start(data, exports_dict,
-                                           process_controller)
-        if iat_start_offset is not None:
-            return MemoryRange(page_addr + iat_start_offset,
-                               section_range.size - iat_start_offset,
-                               section_range.protection)
+        consider(data, page_addr, section_range.size, section_range.protection)
 
     # Look at memory ranges
     for m_range in process_controller.main_module_ranges:
@@ -100,15 +126,60 @@ def _find_iat_from_data_sections(
             data = process_controller.read_process_memory(page_addr, page_size)
             LOG.debug("Looking for the IAT at (%s, %s)", hex(page_addr),
                       hex(page_size))
-            iat_start_offset = _find_iat_start(data, exports_dict,
-                                               process_controller)
-            if iat_start_offset is not None:
-                return MemoryRange(
-                    page_addr + iat_start_offset,
-                    m_range.size - page_index * page_size - iat_start_offset,
-                    m_range.protection)
+            consider(data, page_addr, m_range.size - page_index * page_size,
+                     m_range.protection)
 
-    return None
+    if best_range is not None:
+        LOG.info("Found IAT candidate at %s with %d slots in data section",
+                 hex(best_range.base), best_slots)
+        return best_range
+
+    # The quick scan is a legacy 3.0 optimization. Newer protectors place the
+    # IAT deeper inside large data sections, so scan those sections fully in
+    # large chunks and only feed pointer-run candidates to the validator.
+    LOG.info("Performing full scan in non-executable data sections...")
+    for section_range in section_ranges:
+        section_va = image_base + section_range.base
+        try:
+            if 'x' in process_controller.query_memory_protection(section_va):
+                continue
+        except QueryProcessMemoryError:
+            pass
+
+        offset = 0
+        while offset < section_range.size:
+            chunk_size = min(IAT_SCAN_CHUNK_SIZE, section_range.size - offset)
+            data = process_controller.read_process_memory(
+                section_va + offset, chunk_size)
+            for start_slot, end_slot in _scan_pointer_run_candidates(
+                    data, exports_dict, pointer_size):
+                start_byte = start_slot * pointer_size
+                candidate_data = data[start_byte:end_slot * pointer_size]
+                if not _contains_export(candidate_data, exports_dict,
+                                        pointer_size):
+                    continue
+                candidate_base = section_va + offset + start_byte
+                for start_offset, slot_count in _iter_iat_candidates(
+                        candidate_data, exports_dict, process_controller):
+                    address = candidate_base + start_offset
+                    if slot_count < MIN_IAT_SLOTS:
+                        LOG.warning(
+                            "IAT candidate at %s has only %d slots (< %d), "
+                            "ignoring", hex(address), slot_count,
+                            MIN_IAT_SLOTS)
+                        continue
+                    if slot_count > best_slots:
+                        best_slots = slot_count
+                        iat_offset = offset + start_byte + start_offset
+                        best_range = MemoryRange(
+                            address, section_range.size - iat_offset,
+                            section_range.protection)
+            offset += chunk_size
+
+    if best_range is not None:
+        LOG.info("Found IAT candidate at %s with %d slots in data section",
+                 hex(best_range.base), best_slots)
+    return best_range
 
 
 def _find_iat_from_code_sections(
@@ -179,63 +250,191 @@ def _find_iat_from_code_sections(
     return MemoryRange(iat_candidate_addr, iat_candidate_size, "r--")
 
 
+def _pointer_bounds(pointer_size: int) -> Tuple[int, int]:
+    if pointer_size == 8:
+        return IAT_POINTER_MIN_64, IAT_POINTER_MAX_64
+    if pointer_size == 4:
+        return IAT_POINTER_MIN_32, IAT_POINTER_MAX_32
+    raise NotImplementedError("Platform not supported")
+
+
+def _is_pointer_like(value: int, pointer_size: int,
+                     exports: Dict[int, Dict[str, Any]]) -> bool:
+    if value in exports:
+        return True
+    low, high = _pointer_bounds(pointer_size)
+    return low <= value < high
+
+
+def _count_iat_slots(data: bytes, start_offset: int,
+                     exports: Dict[int, Dict[str,
+                                             Any]], pointer_size: int) -> int:
+    """
+    Measure how many IAT-like slots follow `start_offset`. At most 20% of the
+    slots may be zero or non-pointer values; trailing garbage is not counted.
+    """
+    pointer_format = pointer_size_to_fmt(pointer_size)
+    first_slot = start_offset // pointer_size
+    last_slot = min(len(data) // pointer_size, first_slot + IAT_MAX_RUN_SLOTS)
+    slots = 0
+    non_pointer_count = 0
+    last_acceptable = 0
+    for slot_index in range(first_slot, last_slot):
+        value = struct.unpack_from(pointer_format, data,
+                                   slot_index * pointer_size)[0]
+        slots += 1
+        if _is_pointer_like(value, pointer_size, exports):
+            last_acceptable = slots
+            continue
+        non_pointer_count += 1
+        if non_pointer_count > 2 and non_pointer_count * 5 > slots:
+            break
+        if value == 0:
+            last_acceptable = slots
+    return last_acceptable
+
+
+def _scan_pointer_run_candidates(data: bytes, exports: Dict[int, Dict[str,
+                                                                      Any]],
+                                 pointer_size: int) -> List[Tuple[int, int]]:
+    """
+    Locally find runs of at least MIN_IAT_SLOTS QWORD slots with at most 20%
+    zero/non-pointer values. Returns (start_slot, end_slot) pairs.
+    """
+    pointer_format = pointer_size_to_fmt(pointer_size)
+    slot_count = len(data) // pointer_size
+    if slot_count < MIN_IAT_SLOTS:
+        return []
+    values = struct.unpack(f"<{slot_count}{pointer_format[1]}",
+                           data[:slot_count * pointer_size])
+    good = bytearray(1 if _is_pointer_like(value, pointer_size, exports) else 0
+                     for value in values)
+    bad_prefix: List[int] = [0] * (slot_count + 1)
+    bad_count = 0
+    for index in range(slot_count):
+        if not good[index]:
+            bad_count += 1
+        bad_prefix[index + 1] = bad_count
+
+    runs: List[Tuple[int, int]] = []
+    index = 0
+    while index + MIN_IAT_SLOTS <= slot_count:
+        window_bad = (bad_prefix[index + MIN_IAT_SLOTS] - bad_prefix[index])
+        if window_bad * 5 <= MIN_IAT_SLOTS:
+            start = index
+            end = index + MIN_IAT_SLOTS
+            while end < slot_count:
+                total_bad = bad_prefix[end + 1] - bad_prefix[start]
+                if total_bad * 5 <= end + 1 - start:
+                    end += 1
+                else:
+                    break
+            while (end > start and not good[end - 1] and values[end - 1] != 0):
+                end -= 1
+            if end - start >= MIN_IAT_SLOTS:
+                runs.append((start, end))
+            index = end
+        else:
+            index += 1
+    return runs
+
+
+def _contains_export(data: bytes, exports: Dict[int, Dict[str, Any]],
+                     pointer_size: int) -> bool:
+    pointer_format = pointer_size_to_fmt(pointer_size)
+    slot_count = len(data) // pointer_size
+    if slot_count == 0 or len(exports) == 0:
+        return False
+    values = struct.unpack(f"<{slot_count}{pointer_format[1]}",
+                           data[:slot_count * pointer_size])
+    return any(value in exports for value in values)
+
+
+def _iter_iat_candidates(
+        data: bytes, exports: Dict[int, Dict[str, Any]],
+        process_controller: ProcessController) -> Iterator[Tuple[int, int]]:
+    """
+    Scan the whole buffer for IAT runs. Yields (start_offset, slot_count) for
+    each run that passes the existing export/protection heuristic.
+    """
+    pointer_size = process_controller.pointer_size
+    pointer_format = pointer_size_to_fmt(pointer_size)
+    total_slots = len(data) // pointer_size
+    next_slot = 0
+    while next_slot < total_slots:
+        found = False
+        for slot_index in range(next_slot, total_slots):
+            start_offset = slot_index * pointer_size
+            ptr = struct.unpack_from(pointer_format, data, start_offset)[0]
+            if ptr not in exports:
+                # Avoid a protection RPC for values that cannot be user-mode
+                # pointers (strings, machine code, small integers).
+                if not _is_pointer_like(ptr, pointer_size, exports):
+                    continue
+                try:
+                    if process_controller.query_memory_protection(
+                            ptr) != "rwx":
+                        continue
+                except QueryProcessMemoryError:
+                    continue
+
+            elem_count = min(IAT_VALIDATION_SLOTS, total_slots - slot_index)
+            non_null_count = 0
+            valid_ptr_count = 0
+            rx_dest_count = 0
+            data_end = start_offset + elem_count * pointer_size
+            for i in range(start_offset, data_end, pointer_size):
+                ptr = struct.unpack_from(pointer_format, data, i)[0]
+                if ptr != 0:
+                    non_null_count += 1
+                if ptr in exports:
+                    valid_ptr_count += 1
+                try:
+                    prot = process_controller.query_memory_protection(ptr)
+                    if prot[0] == 'r' and prot[2] == 'x':
+                        rx_dest_count += 1
+                except QueryProcessMemoryError:
+                    pass
+
+            required_valid_elements = int(1 + (non_null_count * 0.02))
+            required_rx_elements = int(1 + (non_null_count * 0.75))
+            if (valid_ptr_count >= required_valid_elements
+                    and rx_dest_count >= required_rx_elements):
+                slot_count = _count_iat_slots(data, start_offset, exports,
+                                              pointer_size)
+                next_slot = slot_index + max(1, slot_count)
+                yield start_offset, slot_count
+                found = True
+                break
+        if not found:
+            return
+
+
+def _find_iat_candidate(data: bytes,
+                        exports: Dict[int, Dict[str, Any]],
+                        process_controller: ProcessController,
+                        min_slots: int = 0) -> Optional[Tuple[int, int]]:
+    for start_offset, slot_count in _iter_iat_candidates(
+            data, exports, process_controller):
+        if slot_count >= min_slots:
+            return start_offset, slot_count
+    return None
+
+
 def _find_iat_start(data: bytes, exports: Dict[int, Dict[str, Any]],
                     process_controller: ProcessController) -> Optional[int]:
     """
     Check whether `data` looks like an "obfuscated" IAT. Themida 3.x wraps
     most of the imports but not all of them (the threshold of 2% of valid
     imports and 75% of pointers to R*X memory has been chosen empirically).
-    Returns `None` if this doesn't look like there's an obfuscated IAT in `data`.
+    Returns `None` if this doesn't look like there's an obfuscated IAT in `data`,
+    or if the detected table has fewer than MIN_IAT_SLOTS slots.
     """
-    ptr_format = pointer_size_to_fmt(process_controller.pointer_size)
-    elem_count = min(100, len(data) // process_controller.pointer_size)
-    LOG.debug("Scanning %d elements, pointer size is %d", elem_count,
-              process_controller.pointer_size)
-    data_size = elem_count * process_controller.pointer_size
-    # Look for beginning of IAT
-    start_offset = 0
-    for i in range(0,
-                   len(data) // process_controller.pointer_size,
-                   process_controller.pointer_size):
-        ptr = struct.unpack(ptr_format,
-                            data[i:i + process_controller.pointer_size])[0]
-        if ptr in exports:
-            start_offset = i
-            break
-        try:
-            if process_controller.query_memory_protection(ptr) == "rwx":
-                start_offset = i
-                break
-        except QueryProcessMemoryError:
-            # Ignore invalid pointers
-            pass
-
-    LOG.debug("Potential start offset %s for the IAT", hex(start_offset))
-    non_null_count = 0
-    valid_ptr_count = 0
-    rx_dest_count = 0
-    for i in range(start_offset, data_size, process_controller.pointer_size):
-        ptr = struct.unpack(ptr_format,
-                            data[i:i + process_controller.pointer_size])[0]
-        if ptr != 0:
-            non_null_count += 1
-        if ptr in exports:
-            valid_ptr_count += 1
-        try:
-            prot = process_controller.query_memory_protection(ptr)
-            if prot[0] == 'r' and prot[2] == 'x':
-                rx_dest_count += 1
-        except QueryProcessMemoryError:
-            pass
-
-    LOG.debug("Non-null pointer count: %d", non_null_count)
-    LOG.debug("Valid APIs count: %d", valid_ptr_count)
-    LOG.debug("R*X destination count: %d", rx_dest_count)
-    required_valid_elements = int(1 + (non_null_count * 0.02))
-    required_rx_elements = int(1 + (non_null_count * 0.75))
-    if valid_ptr_count >= required_valid_elements and rx_dest_count >= required_rx_elements:
-        return start_offset
-    return None
+    candidate = _find_iat_candidate(data, exports, process_controller,
+                                    MIN_IAT_SLOTS)
+    if candidate is None:
+        return None
+    return candidate[0]
 
 
 def _unwrap_iat(
