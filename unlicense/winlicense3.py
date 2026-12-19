@@ -448,6 +448,24 @@ def _find_iat_start(data: bytes, exports: Dict[int, Dict[str, Any]],
     return candidate[0]
 
 
+def _iter_iat_pages(iat_addr: int, iat_size: int,
+                    page_size: int) -> Iterator[Tuple[int, int]]:
+    """
+    Yield (read_addr, read_size) page slices covering exactly
+    [iat_addr, iat_addr + iat_size), clipped at both window ends.
+    """
+    if iat_size <= 0:
+        return
+    end = iat_addr + iat_size
+    page_start = iat_addr - (iat_addr % page_size)
+    while page_start < end:
+        page_end = page_start + page_size
+        read_addr = max(page_start, iat_addr)
+        read_end = min(page_end, end)
+        yield read_addr, read_end - read_addr
+        page_start = page_end
+
+
 def _unwrap_iat(
         iat_range: MemoryRange,
         process_controller: ProcessController) -> Optional[Tuple[int, int]]:
@@ -471,10 +489,8 @@ def _unwrap_iat(
     resolved_import_count = 0
     successive_failures = 0
     last_resolution_offset = 0
-    for current_addr in range(iat_range.base, iat_range.base + iat_range.size,
-                              process_controller.page_size):
-        data_size = process_controller.page_size - (
-            current_addr % process_controller.page_size)
+    for current_addr, data_size in _iter_iat_pages(
+            iat_range.base, iat_range.size, process_controller.page_size):
         page_data = process_controller.read_process_memory(
             current_addr, data_size)
         for i in range(0, len(page_data), process_controller.pointer_size):
