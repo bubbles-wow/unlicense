@@ -29,6 +29,7 @@ def run_unlicense(
     force_oep: Optional[int] = None,
     target_version: Optional[int] = None,
     timeout: int = 10,
+    oep_strategy: str = "guard",
 ) -> None:
     """
     Unpack executables protected with Themida/WinLicense 2.x and 3.x
@@ -60,6 +61,15 @@ def run_unlicense(
                   "This is most likely a 32 vs 64 bit mismatch.")
         sys.exit(3)
 
+    if oep_strategy not in ("guard", "poll"):
+        LOG.error(
+            "Invalid OEP detection strategy: '%s' "
+            "(expected 'guard' or 'poll')", oep_strategy)
+        sys.exit(2)
+    if oep_strategy == "poll" and pe_path.suffix.lower() == ".dll":
+        LOG.error("The 'poll' OEP detection strategy only supports EXE files")
+        sys.exit(2)
+
     section_ranges = get_section_ranges(pe_to_dump)
     text_section_ranges = probe_text_sections(pe_to_dump)
     if text_section_ranges is None:
@@ -82,7 +92,10 @@ def run_unlicense(
 
     # Spawn the packed executable and instrument it to find its OEP
     process_controller = frida_exec.spawn_and_instrument(
-        pe_path, text_section_ranges, notify_oep_reached)
+        pe_path,
+        text_section_ranges,
+        notify_oep_reached,
+        oep_strategy=oep_strategy)
     try:
         # Block until OEP is reached
         if not oep_reached.wait(float(timeout)):

@@ -7,6 +7,7 @@ from typing import (List, Callable, Dict, Any, Optional)
 import frida
 import frida.core
 
+from .oep_polling import TextOepWatcher, get_remote_module_base
 from .process_control import (ProcessController, Architecture, MemoryRange,
                               QueryProcessMemoryError, ReadProcessMemoryError,
                               WriteProcessMemoryError)
@@ -20,9 +21,12 @@ OepReachedCallback = Callable[[int, int, bool], None]
 
 class FridaProcessController(ProcessController):
 
-    def __init__(self, pid: int, main_module_name: str,
+    def __init__(self,
+                 pid: int,
+                 main_module_name: str,
                  frida_session: frida.core.Session,
-                 frida_script: frida.core.Script):
+                 frida_script: frida.core.Script,
+                 oep_watcher: Optional[TextOepWatcher] = None):
         frida_rpc = frida_script.exports
 
         # Initialize ProcessController
@@ -34,6 +38,7 @@ class FridaProcessController(ProcessController):
         # Initialize FridaProcessController specifics
         self._frida_rpc = frida_rpc
         self._frida_session = frida_session
+        self._oep_watcher = oep_watcher
         self._exported_functions_cache: Optional[Dict[int, Dict[str,
                                                                 Any]]] = None
 
@@ -130,7 +135,10 @@ class FridaProcessController(ProcessController):
             raise WriteProcessMemoryError from rpc_exception
 
     def terminate_process(self) -> None:
-        self._frida_rpc.notify_dumping_finished()
+        if self._oep_watcher is not None:
+            self._oep_watcher.stop()
+        else:
+            self._frida_rpc.notify_dumping_finished()
         frida.kill(self.pid)
         self._frida_session.detach()
 
@@ -155,9 +163,10 @@ def _str_to_architecture(frida_arch: str) -> Architecture:
     raise ValueError
 
 
-def spawn_and_instrument(
-        pe_path: Path, text_section_ranges: List[MemoryRange],
-        notify_oep_reached: OepReachedCallback) -> ProcessController:
+def spawn_and_instrument(pe_path: Path,
+                         text_section_ranges: List[MemoryRange],
+                         notify_oep_reached: OepReachedCallback,
+                         oep_strategy: str = "guard") -> ProcessController:
     pid: int
     if pe_path.suffix == ".dll":
         # Use `rundll32` to load the DLL
@@ -178,10 +187,26 @@ def spawn_and_instrument(
     script.load()
 
     frida_rpc = script.exports
+    oep_watcher: Optional[TextOepWatcher] = None
+    if oep_strategy == "poll":
+        try:
+            image_base = get_remote_module_base(pid, pe_path.name)
+        except OSError:
+            image_base = None
+        if image_base is None:
+            raise RuntimeError("Failed to find base address of module '%s'" %
+                               pe_path.name)
+        LOG.info("Resolved image base for '%s': %s", pe_path.name,
+                 hex(image_base))
+        oep_watcher = TextOepWatcher(pid, image_base, text_section_ranges,
+                                     notify_oep_reached)
+        oep_watcher.start()
+    else:
+        frida_rpc.setup_oep_tracing(pe_path.name,
+                                    [[r.base, r.size]
+                                     for r in text_section_ranges])
     process_controller = FridaProcessController(pid, main_module_name, session,
-                                                script)
-    frida_rpc.setup_oep_tracing(pe_path.name, [[r.base, r.size]
-                                               for r in text_section_ranges])
+                                                script, oep_watcher)
     frida.resume(pid)
 
     return process_controller
