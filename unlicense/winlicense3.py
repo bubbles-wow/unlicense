@@ -1,6 +1,6 @@
 import logging
 import struct
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from capstone import CS_ARCH_X86, CS_MODE_32, CS_MODE_64, Cs  # type: ignore
 
@@ -24,10 +24,15 @@ IAT_POINTER_MIN_32 = 0x10000
 IAT_POINTER_MAX_32 = 0x100000000
 
 
-def fix_and_dump_pe(process_controller: ProcessController, pe_file_path: str,
-                    image_base: int, oep: int,
-                    section_ranges: List[MemoryRange],
-                    text_section_range: MemoryRange) -> None:
+def fix_and_dump_pe(
+        process_controller: ProcessController,
+        pe_file_path: str,
+        image_base: int,
+        oep: int,
+        section_ranges: List[MemoryRange],
+        text_section_range: MemoryRange,
+        pre_dump_freeze: Optional[Callable[[], None]] = None,
+        post_dump_resume: Optional[Callable[[], None]] = None) -> None:
     """
     Main dumping routine for Themida/WinLicense 3.x.
     """
@@ -51,8 +56,14 @@ def fix_and_dump_pe(process_controller: ProcessController, pe_file_path: str,
     LOG.info("Fixed IAT at %s, size=%s", hex(iat_addr), hex(iat_size))
 
     LOG.info("Dumping PE with OEP=%s ...", hex(oep))
-    dump_pe(process_controller, pe_file_path, image_base, oep, iat_addr,
-            iat_size, False)
+    if pre_dump_freeze is not None:
+        pre_dump_freeze()
+    try:
+        dump_pe(process_controller, pe_file_path, image_base, oep, iat_addr,
+                iat_size, False)
+    finally:
+        if post_dump_resume is not None:
+            post_dump_resume()
 
 
 def _find_iat(process_controller: ProcessController, image_base: int,

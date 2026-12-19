@@ -3,11 +3,11 @@ import os
 import sys
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import fire  # type: ignore
 
-from . import frida_exec, winlicense2, winlicense3
+from . import frida_exec, oep_polling, winlicense2, winlicense3
 from .dump_utils import dump_dotnet_assembly, dump_pe, get_section_ranges, interpreter_can_dump_pe, probe_text_sections
 from .logger import setup_logger
 from .version_detection import detect_winlicense_version
@@ -132,9 +132,16 @@ def run_unlicense(
                                         dumped_image_base, dumped_oep,
                                         text_section_range)
         elif target_version == 3:
+            pre_dump_freeze: Optional[Callable[[], None]] = None
+            post_dump_resume: Optional[Callable[[], None]] = None
+            if oep_strategy == "poll":
+                pid = process_controller.pid
+                pre_dump_freeze = lambda: oep_polling.suspend_process(pid)
+                post_dump_resume = lambda: oep_polling.resume_process(pid)
             winlicense3.fix_and_dump_pe(process_controller, pe_to_dump,
                                         dumped_image_base, dumped_oep,
-                                        section_ranges, text_section_range)
+                                        section_ranges, text_section_range,
+                                        pre_dump_freeze, post_dump_resume)
     finally:
         # Try to kill the process on exit
         process_controller.terminate_process()
