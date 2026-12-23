@@ -129,10 +129,13 @@ def _unicorn_hook_unmapped(uc: Uc, _access: Any, address: int, _size: int,
                            _value: int,
                            process_controller: ProcessController) -> bool:
     LOG.debug("Unmapped memory at %s", hex(address))
-    if address == 0:
+    page_size = process_controller.page_size
+    if address < page_size:
+        # Reads near the null page (e.g. dereferencing 0x10) are failures, not
+        # memory to map: don't hand them to unicorn.
+        LOG.debug("Ignoring read in the null page at %s", hex(address))
         return False
 
-    page_size = process_controller.page_size
     aligned_addr = address - (address & (page_size - 1))
     try:
         in_process_data = process_controller.read_process_memory(

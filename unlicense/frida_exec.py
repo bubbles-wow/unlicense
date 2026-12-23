@@ -38,6 +38,7 @@ class FridaProcessController(ProcessController):
         # Initialize FridaProcessController specifics
         self._frida_rpc = frida_rpc
         self._frida_session = frida_session
+        self._frida_script = frida_script
         self._oep_watcher = oep_watcher
         self._exported_functions_cache: Optional[Dict[int, Dict[str,
                                                                 Any]]] = None
@@ -129,6 +130,10 @@ class FridaProcessController(ProcessController):
             raise ReadProcessMemoryError from rpc_exception
 
     def write_process_memory(self, address: int, data: List[int]) -> None:
+        if getattr(self._frida_script, "is_destroyed", False):
+            raise WriteProcessMemoryError(
+                "cannot write process memory: the Frida script was destroyed "
+                "(target detached or crashed)")
         try:
             self._frida_rpc.write_process_memory(hex(address), data)
         except frida.core.RPCException as rpc_exception:
@@ -137,6 +142,8 @@ class FridaProcessController(ProcessController):
     def terminate_process(self) -> None:
         if self._oep_watcher is not None:
             self._oep_watcher.stop()
+            # Release the thread parked at the OEP before tearing down.
+            self._oep_watcher.release_thread()
         else:
             self._frida_rpc.notify_dumping_finished()
         frida.kill(self.pid)
@@ -179,6 +186,7 @@ def spawn_and_instrument(pe_path: Path,
 
     main_module_name = pe_path.name
     session = frida.attach(pid)
+    session.on('detached', _on_session_detached)
     frida_js = resources.open_text("unlicense.resources", "frida.js").read()
     script = session.create_script(frida_js)
     on_message_callback = functools.partial(_frida_callback,
@@ -210,6 +218,12 @@ def spawn_and_instrument(pe_path: Path,
     frida.resume(pid)
 
     return process_controller
+
+
+def _on_session_detached(reason: str, crash: Any = None) -> None:
+    LOG.warning("Frida session detached: %s", reason)
+    if crash is not None:
+        LOG.warning("Frida detach crash details: %s", crash)
 
 
 def _frida_callback(notify_oep_reached: OepReachedCallback,

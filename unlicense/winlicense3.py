@@ -116,9 +116,12 @@ def _find_iat_from_data_sections(
                 continue
             if slot_count > best_slots:
                 best_slots = slot_count
-                best_range = MemoryRange(data_base + start_offset,
-                                         remaining_size - start_offset,
-                                         protection)
+                # Only keep the validated slots: the rest of the section is
+                # unrelated data and must not be read/written back as IAT.
+                best_range = MemoryRange(
+                    data_base + start_offset,
+                    min(slot_count * pointer_size,
+                        remaining_size - start_offset), protection)
 
     # Look at the beginning of PE sections
     for section_range in section_ranges:
@@ -181,9 +184,8 @@ def _find_iat_from_data_sections(
                         continue
                     if slot_count > best_slots:
                         best_slots = slot_count
-                        iat_offset = offset + start_byte + start_offset
                         best_range = MemoryRange(
-                            address, section_range.size - iat_offset,
+                            address, slot_count * pointer_size,
                             section_range.protection)
             offset += chunk_size
 

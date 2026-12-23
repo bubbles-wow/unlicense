@@ -4,6 +4,12 @@
 ### Changed
 - Default OEP detection strategy is now `poll`; the previous `guard` strategy is still available via `--oep_strategy guard`
 
+### Fixed
+- The IAT search now sizes the detected IAT window from the validated slot count instead of the remaining section size, avoiding oversized read/write-back windows for Themida/Winlicense 3.x
+- The `poll` OEP strategy now suspends the thread that reached the OEP until dumping finishes, so the target stops initializing
+- Report a clear error when writing the fixed IAT after the Frida script was destroyed, and log the Frida session detach reason
+- Ignore emulated memory reads near the null page instead of forwarding them to unicorn
+
 ## [0.4.0] - 2023-08-14
 ### Added
 - Add a `--no_imports` option that allows dumping PEs at the original entry point without fixing imports
