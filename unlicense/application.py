@@ -3,7 +3,7 @@ import os
 import sys
 import threading
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
 
 import fire  # type: ignore
 
@@ -79,6 +79,7 @@ def run_unlicense(
     dumped_image_base = 0
     dumped_oep = 0
     is_dotnet = False
+    process_frozen = False
     oep_reached = threading.Event()
 
     def notify_oep_reached(image_base: int, oep: int, dotnet: bool) -> None:
@@ -132,17 +133,23 @@ def run_unlicense(
                                         dumped_image_base, dumped_oep,
                                         text_section_range)
         elif target_version == 3:
-            pre_dump_freeze: Optional[Callable[[], None]] = None
-            post_dump_resume: Optional[Callable[[], None]] = None
             if oep_strategy == "poll":
-                pid = process_controller.pid
-                pre_dump_freeze = lambda: oep_polling.suspend_process(pid)
-                post_dump_resume = lambda: oep_polling.resume_process(pid)
+                # Everything the dumping code needs over Frida is fetched
+                # now, then the whole process is frozen for the rest of the
+                # dump (all further memory access goes through Win32 APIs).
+                process_controller.preload_frida_data()
+                oep_polling.suspend_process(process_controller.pid)
+                process_frozen = True
+                LOG.info("Process frozen at OEP")
             winlicense3.fix_and_dump_pe(process_controller, pe_to_dump,
                                         dumped_image_base, dumped_oep,
-                                        section_ranges, text_section_range,
-                                        pre_dump_freeze, post_dump_resume)
+                                        section_ranges, text_section_range)
     finally:
+        if process_frozen:
+            try:
+                oep_polling.resume_process(process_controller.pid)
+            except OSError:
+                LOG.warning("Failed to resume the target process")
         # Try to kill the process on exit
         process_controller.terminate_process()
 

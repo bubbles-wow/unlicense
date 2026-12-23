@@ -97,6 +97,12 @@ class ProcessController(abc.ABC):
     def terminate_process(self) -> None:
         raise NotImplementedError
 
+    def preload_frida_data(self) -> None:
+        """
+        Prefetch data that will be needed while the target is frozen, since
+        Frida RPCs cannot be used on a suspended process. No-op by default.
+        """
+
     @property
     def main_module_ranges(self) -> List[MemoryRange]:
         # Lazily load ranges on first request (after OEP has been reached)

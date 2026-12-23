@@ -3,6 +3,7 @@
 ## [Unreleased]
 ### Changed
 - Default OEP detection strategy is now `poll`; the previous `guard` strategy is still available via `--oep_strategy guard`
+- In `poll` mode, the whole target process is now frozen once the OEP is reached and all memory reads, writes, protection changes, range lookups and module enumeration during dumping go through Win32 APIs (ReadProcessMemory/WriteProcessMemory/VirtualProtectEx/VirtualQueryEx), so the dump no longer depends on Frida RPCs on a suspended process
 
 ### Fixed
 - The IAT search now sizes the detected IAT window from the validated slot count instead of the remaining section size, avoiding oversized read/write-back windows for Themida/Winlicense 3.x

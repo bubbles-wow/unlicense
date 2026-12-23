@@ -12,7 +12,6 @@ TH32CS_SNAPTHREAD = 0x4
 TH32CS_SNAPMODULE = 0x8
 THREAD_GET_CONTEXT = 0x8
 THREAD_QUERY_INFORMATION = 0x40
-THREAD_SUSPEND_RESUME = 0x2
 PROCESS_SUSPEND_RESUME = 0x0800
 CONTEXT_AMD64 = 0x100000
 CONTEXT_FULL = CONTEXT_AMD64 | 0x1 | 0x2 | 0x4
@@ -116,10 +115,6 @@ kernel32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 kernel32.OpenThread.restype = wintypes.HANDLE
 kernel32.GetThreadContext.argtypes = [wintypes.HANDLE, ctypes.POINTER(CONTEXT)]
 kernel32.GetThreadContext.restype = wintypes.BOOL
-kernel32.SuspendThread.argtypes = [wintypes.HANDLE]
-kernel32.SuspendThread.restype = wintypes.DWORD
-kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
-kernel32.ResumeThread.restype = wintypes.DWORD
 kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 kernel32.OpenProcess.restype = wintypes.HANDLE
 
@@ -230,32 +225,6 @@ def read_thread_context(tid: int) -> Optional[CONTEXT]:
         kernel32.CloseHandle(handle)
 
 
-def suspend_thread(tid: int) -> int:
-    """Suspend a thread, returning an open handle used to resume it later."""
-    handle = kernel32.OpenThread(THREAD_SUSPEND_RESUME, False, tid)
-    if not handle:
-        raise OSError(f"OpenThread(THREAD_SUSPEND_RESUME) failed for tid {tid} "
-                      f"(error {ctypes.get_last_error()})")
-    previous_count = kernel32.SuspendThread(handle)
-    if previous_count == 0xFFFFFFFF:
-        kernel32.CloseHandle(handle)
-        raise OSError(f"SuspendThread failed for tid {tid} "
-                      f"(error {ctypes.get_last_error()})")
-    LOG.info("Suspended thread %d at OEP (previous suspend count %d)", tid,
-             previous_count)
-    return int(handle)
-
-
-def resume_thread(handle: int) -> None:
-    """Resume a thread suspended by `suspend_thread` and close its handle."""
-    try:
-        if kernel32.ResumeThread(handle) == 0xFFFFFFFF:
-            LOG.warning("ResumeThread failed (error %d)",
-                        ctypes.get_last_error())
-    finally:
-        kernel32.CloseHandle(handle)
-
-
 class TextOepWatcher(threading.Thread):
     """Polls target thread RIPs from outside until one lands in .text."""
 
@@ -274,17 +243,9 @@ class TextOepWatcher(threading.Thread):
                                                 image_base + r.base + r.size)
                                                for r in text_section_ranges]
         self._stop_event = threading.Event()
-        # Handle of the OEP thread parked in `run`, resumed by `release_thread`.
-        self._parked_thread: Optional[int] = None
 
     def stop(self) -> None:
         self._stop_event.set()
-
-    def release_thread(self) -> None:
-        """Resume the OEP thread parked by `run` (idempotent)."""
-        parked_thread, self._parked_thread = self._parked_thread, None
-        if parked_thread is not None:
-            resume_thread(parked_thread)
 
     def run(self) -> None:
         while not self._stop_event.is_set():
@@ -301,13 +262,6 @@ class TextOepWatcher(threading.Thread):
                     LOG.info(
                         "First sampled RIP in .text: thread=%d RIP=%s (RVA=%s)",
                         tid, hex(rip), hex(rip - self.image_base))
-                    # Park the thread at the OEP so the target stops
-                    # initializing while the dump runs.
-                    try:
-                        self._parked_thread = suspend_thread(tid)
-                    except OSError as exc:
-                        LOG.warning("Failed to suspend OEP thread %d: %s", tid,
-                                    exc)
                     self.notify_oep_reached(self.image_base, rip, False)
                     return
             self._stop_event.wait(self.poll_interval)
