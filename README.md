@@ -77,6 +77,9 @@ FLAGS
     --timeout=TIMEOUT
         Type: int
         Default: 10
+    --oep_strategy=OEP_STRATEGY
+        Type: str
+        Default: poll
 
 NOTES
     You can also use flags syntax for POSITIONAL ARGUMENTS

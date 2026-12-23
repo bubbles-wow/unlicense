@@ -1,6 +1,8 @@
 # Changelog
 
 ## [Unreleased]
+### Changed
+- Default OEP detection strategy is now `poll`; the previous `guard` strategy is still available via `--oep_strategy guard`
 
 ## [0.4.0] - 2023-08-14
 ### Added

@@ -29,7 +29,7 @@ def run_unlicense(
     force_oep: Optional[int] = None,
     target_version: Optional[int] = None,
     timeout: int = 10,
-    oep_strategy: str = "guard",
+    oep_strategy: str = "poll",
 ) -> None:
     """
     Unpack executables protected with Themida/WinLicense 2.x and 3.x
