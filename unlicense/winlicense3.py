@@ -184,9 +184,9 @@ def _find_iat_from_data_sections(
                         continue
                     if slot_count > best_slots:
                         best_slots = slot_count
-                        best_range = MemoryRange(
-                            address, slot_count * pointer_size,
-                            section_range.protection)
+                        best_range = MemoryRange(address,
+                                                 slot_count * pointer_size,
+                                                 section_range.protection)
             offset += chunk_size
 
     if best_range is not None:
