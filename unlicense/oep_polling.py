@@ -3,7 +3,7 @@ import logging
 import threading
 import time
 from ctypes import wintypes
-from typing import Callable, Iterable, List, Optional, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from .process_control import MemoryRange
 
@@ -14,6 +14,9 @@ TH32CS_SNAPMODULE = 0x8
 THREAD_GET_CONTEXT = 0x8
 THREAD_QUERY_INFORMATION = 0x40
 PROCESS_SUSPEND_RESUME = 0x0800
+PROCESS_QUERY_INFORMATION = 0x0400
+STATUS_NO_MORE_ENTRIES = 0x8000001A
+DENSITY_REPORT_INTERVAL = 5.0
 CONTEXT_AMD64 = 0x100000
 CONTEXT_FULL = CONTEXT_AMD64 | 0x1 | 0x2 | 0x4
 MAX_PATH = 260
@@ -118,12 +121,22 @@ kernel32.GetThreadContext.argtypes = [wintypes.HANDLE, ctypes.POINTER(CONTEXT)]
 kernel32.GetThreadContext.restype = wintypes.BOOL
 kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.GetThreadId.argtypes = [wintypes.HANDLE]
+kernel32.GetThreadId.restype = wintypes.DWORD
 
 ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
 ntdll.NtSuspendProcess.argtypes = [wintypes.HANDLE]
 ntdll.NtSuspendProcess.restype = wintypes.LONG
 ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
 ntdll.NtResumeProcess.restype = wintypes.LONG
+_native_get_next_thread = getattr(ntdll, "NtGetNextThread", None)
+if _native_get_next_thread is not None:
+    _native_get_next_thread.argtypes = [
+        wintypes.HANDLE, wintypes.HANDLE, wintypes.DWORD, wintypes.ULONG,
+        wintypes.ULONG,
+        ctypes.POINTER(wintypes.HANDLE)
+    ]
+    _native_get_next_thread.restype = wintypes.LONG
 
 
 def _create_snapshot(flags: int, pid: int) -> int:
@@ -195,7 +208,40 @@ def resume_process(pid: int) -> None:
         kernel32.CloseHandle(handle)
 
 
+def _enumerate_process_thread_ids(pid: int) -> Optional[List[int]]:
+    if _native_get_next_thread is None:
+        return None
+    handle = kernel32.OpenProcess(PROCESS_QUERY_INFORMATION, False, pid)
+    if not handle:
+        return None
+    thread_ids: List[int] = []
+    current = wintypes.HANDLE()
+    try:
+        while True:
+            next_thread = wintypes.HANDLE()
+            status = _native_get_next_thread(handle, current,
+                                             THREAD_QUERY_INFORMATION, 0, 0,
+                                             ctypes.byref(next_thread))
+            if current.value:
+                kernel32.CloseHandle(current)
+            current = next_thread
+            if status != 0:
+                if status & 0xffffffff == STATUS_NO_MORE_ENTRIES:
+                    return thread_ids
+                return None
+            thread_id = kernel32.GetThreadId(current)
+            if thread_id:
+                thread_ids.append(int(thread_id))
+    finally:
+        if current.value:
+            kernel32.CloseHandle(current)
+        kernel32.CloseHandle(handle)
+
+
 def snapshot_thread_ids(pid: int) -> List[int]:
+    fast_ids = _enumerate_process_thread_ids(pid)
+    if fast_ids is not None:
+        return fast_ids
     snapshot = _create_snapshot(TH32CS_SNAPTHREAD, 0)
     thread_ids: List[int] = []
     try:
@@ -228,7 +274,13 @@ def read_thread_context(tid: int) -> Optional[CONTEXT]:
 
 class TextOepWatcher(threading.Thread):
     """Polls target thread RIPs until one lands in an original executable
-    section."""
+    section.
+
+    Detection runs on all threads at the base poll interval. Once priority
+    threads are added, a dense ring polls only those threads while the
+    remaining threads keep a round-robin budget of one non-priority sample per
+    base interval tick.
+    """
 
     def __init__(self,
                  pid: int,
@@ -249,66 +301,152 @@ class TextOepWatcher(threading.Thread):
             for r in executable_section_ranges
         ]
         self._stop_event = threading.Event()
-        self._wake_event = threading.Event()
         self._lock = threading.Lock()
         self._priority_thread_ids: Set[int] = set()
         self._dense_enabled = False
+        self._thread_ids_cache: List[int] = []
+        self._non_priority_cursor = 0
+        self._priority_last_sample: Dict[int, float] = {}
+        self._revisit_intervals: List[float] = []
+        self._dense_started = False
+        self._next_base_sample = 0.0
+        self._next_density_report = 0.0
         self.found = threading.Event()
 
     def stop(self) -> None:
         self._stop_event.set()
-        self._wake_event.set()
 
     def add_priority_threads(self, thread_ids: Iterable[int]) -> None:
         """Switch to dense polling and prioritize the given threads."""
         with self._lock:
             self._priority_thread_ids.update(thread_ids)
             self._dense_enabled = bool(self._priority_thread_ids)
-        self._wake_event.set()
+
+    def _check_thread(self, tid: int) -> bool:
+        context = read_thread_context(tid)
+        if context is None:
+            return False
+        rip = int(context.Rip)
+        if any(start <= rip < end for start, end in self._ranges):
+            LOG.info(
+                "First sampled RIP in original executable section: "
+                "thread=%d RIP=%s (RVA=%s)", tid, hex(rip),
+                hex(rip - self.image_base))
+            self.found.set()
+            self.notify_oep_reached(self.image_base, rip, False)
+            return True
+        return False
 
     def _check_threads(self, thread_ids: Iterable[int]) -> bool:
         for tid in thread_ids:
-            context = read_thread_context(tid)
-            if context is None:
-                continue
-            rip = int(context.Rip)
-            if any(start <= rip < end for start, end in self._ranges):
-                LOG.info(
-                    "First sampled RIP in original executable section: "
-                    "thread=%d RIP=%s (RVA=%s)", tid, hex(rip),
-                    hex(rip - self.image_base))
-                self.found.set()
-                self.notify_oep_reached(self.image_base, rip, False)
+            if self._check_thread(tid):
                 return True
         return False
 
+    def _sample_priority_threads(self) -> bool:
+        with self._lock:
+            priority_thread_ids = list(self._priority_thread_ids)
+        for tid in priority_thread_ids:
+            now = time.perf_counter()
+            previous = self._priority_last_sample.get(tid)
+            if previous is not None:
+                self._revisit_intervals.append(now - previous)
+            self._priority_last_sample[tid] = now
+            if self._check_thread(tid):
+                return True
+        return False
+
+    def _refresh_thread_cache(self) -> None:
+        try:
+            self._thread_ids_cache = snapshot_thread_ids(self.pid)
+        except OSError:
+            self._thread_ids_cache = []
+        self._non_priority_cursor = 0
+
+    def _sample_next_non_priority_thread(self) -> bool:
+        with self._lock:
+            priority_thread_ids = set(self._priority_thread_ids)
+        if (not self._thread_ids_cache
+                or self._non_priority_cursor >= len(self._thread_ids_cache)):
+            self._refresh_thread_cache()
+        if not self._thread_ids_cache:
+            return False
+        start = self._non_priority_cursor
+        for offset, tid in enumerate(self._thread_ids_cache[start:]):
+            if tid in priority_thread_ids:
+                continue
+            self._non_priority_cursor = start + offset + 1
+            return self._check_thread(tid)
+        self._non_priority_cursor = len(self._thread_ids_cache)
+        return False
+
+    def _report_density(self) -> None:
+        intervals = self._revisit_intervals
+        self._revisit_intervals = []
+        self._priority_last_sample = {}
+        with self._lock:
+            priority_count = len(self._priority_thread_ids)
+        if not intervals:
+            LOG.debug(
+                "OEP dense polling: priority_threads=%d samples=0 "
+                "revisit_ms min=n/a median=n/a max=n/a", priority_count)
+            return
+        ordered = sorted(intervals)
+        count = len(ordered)
+        min_ms = ordered[0] * 1000.0
+        if count % 2:
+            median_ms = ordered[count // 2] * 1000.0
+        else:
+            median_ms = (ordered[count // 2 - 1] + ordered[count // 2]) * 500.0
+        max_ms = ordered[-1] * 1000.0
+        LOG.debug(
+            "OEP dense polling: priority_threads=%d samples=%d "
+            "revisit_ms min=%.3f median=%.3f max=%.3f", priority_count, count,
+            min_ms, median_ms, max_ms)
+
     def run(self) -> None:
-        last_full_scan = 0.0
         while not self._stop_event.is_set():
-            try:
-                thread_ids = snapshot_thread_ids(self.pid)
-            except OSError:
-                return
+            cycle_start = time.perf_counter()
             with self._lock:
                 dense = self._dense_enabled
-                priority_tids = self._priority_thread_ids.intersection(
-                    thread_ids)
             if dense:
-                if self._check_threads(priority_tids):
+                if not self._dense_started:
+                    self._dense_started = True
+                    self._next_base_sample = cycle_start
+                    self._next_density_report = (cycle_start +
+                                                 DENSITY_REPORT_INTERVAL)
+                    self._priority_last_sample.clear()
+                    self._revisit_intervals.clear()
+                    self._non_priority_cursor = 0
+                if self._sample_priority_threads():
+                    self._report_density()
                     return
-                now = time.monotonic()
-                if now - last_full_scan >= self.poll_interval:
-                    last_full_scan = now
-                    other_tids = [
-                        tid for tid in thread_ids if tid not in priority_tids
-                    ]
-                    if self._check_threads(other_tids):
+                now = time.perf_counter()
+                if now >= self._next_base_sample:
+                    self._next_base_sample = now + self.poll_interval
+                    if self._sample_next_non_priority_thread():
+                        self._report_density()
                         return
+                if now >= self._next_density_report:
+                    self._report_density()
+                    self._next_density_report = now + DENSITY_REPORT_INTERVAL
                 interval = self.dense_poll_interval
             else:
-                last_full_scan = time.monotonic()
+                try:
+                    thread_ids = snapshot_thread_ids(self.pid)
+                except OSError:
+                    return
+                self._thread_ids_cache = thread_ids
                 if self._check_threads(thread_ids):
                     return
                 interval = self.poll_interval
-            self._wake_event.wait(interval)
-            self._wake_event.clear()
+            delay = interval - (time.perf_counter() - cycle_start)
+            if delay > 0:
+                if dense:
+                    # keep the compact ring under 1ms: Windows sleep granularity
+                    # jumps to ~1ms past ~0.45ms, so cap the sleep and skip it
+                    # when the remaining budget is tiny.
+                    if delay > 0.0001:
+                        time.sleep(min(delay, 0.00035))
+                else:
+                    time.sleep(delay)
