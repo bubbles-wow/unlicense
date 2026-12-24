@@ -54,10 +54,12 @@ SYNOPSIS
 DESCRIPTION
     Unpack executables protected with Themida/WinLicense 2.x and 3.x
 
-    OEP strategies (--oep_strategy): 'poll' (default, scan all threads),
-    'guard' (catch guard page exceptions), 'hook' (observe
-    NtProtectVirtualMemory and then poll the unpacking thread at high
-    frequency; for Themida 3.x when an earlier OEP capture is wanted).
+    OEP strategies (--oep_strategy): 'poll' (default, poll all threads for
+    the first execution of any original executable section), 'guard' (catch
+    guard page exceptions), 'hook' (detect the same way as 'poll'; observe
+    NtProtectVirtualMemory only to raise the polling density and prioritize
+    the calling threads, falling back to regular polling when nothing is
+    observed).
 
 POSITIONAL ARGUMENTS
     PE_TO_DUMP
@@ -95,17 +97,18 @@ NOTES
 `--oep_strategy` selects how the original entry point is detected:
 
 * `poll` (default): scans all target threads from startup and stops the first
-  time one is sampled inside `.text` (EXEs only).
+  time one is sampled inside any original executable section of the main
+  module (EXEs only).
 * `guard`: makes `.text` inaccessible and catches the first execution
   exception through a Frida exception handler.
-* `hook`: intended for Themida 3.x when an earlier OEP capture is wanted. It
-  observes the main module's `NtProtectVirtualMemory` calls without changing
-  any page protection; once `.text` has been marked executable and those calls
-  have been quiet for 300 ms, it polls only the unpacking thread at high
-  frequency until its RIP enters `.text` (EXEs only). If the expected
-  unpacking pattern is not observed within `--timeout`, or the targeted thread
-  does not enter `.text` within 30 seconds, it fails with an error
-  recommending `--oep_strategy poll` (there is no silent fallback).
+* `hook`: detects the OEP the same way as `poll`: the first thread whose RIP
+  is sampled inside any original executable section of the main module is the
+  OEP. It additionally observes the main module's `NtProtectVirtualMemory`
+  calls without changing any page protection; observed events that make part
+  of those sections executable only raise the sampling density and prioritize
+  the calling threads (all threads are still checked). If the observation
+  fails or nothing matches, the regular-density all-thread scan keeps running
+  automatically, with no error and no need to switch strategies (EXEs only).
 
 With `poll` and `hook`, the target process is frozen as a whole immediately
 after the OEP is reached, so it can be dumped before a target that exits on its

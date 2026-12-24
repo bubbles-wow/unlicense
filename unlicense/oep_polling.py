@@ -1,8 +1,9 @@
 import ctypes
 import logging
 import threading
+import time
 from ctypes import wintypes
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Iterable, List, Optional, Set, Tuple
 
 from .process_control import MemoryRange
 
@@ -226,61 +227,88 @@ def read_thread_context(tid: int) -> Optional[CONTEXT]:
 
 
 class TextOepWatcher(threading.Thread):
-    """Polls target thread RIPs from outside until one lands in .text."""
+    """Polls target thread RIPs until one lands in an original executable
+    section."""
 
     def __init__(self,
                  pid: int,
                  image_base: int,
-                 text_section_ranges: List[MemoryRange],
+                 executable_section_ranges: List[MemoryRange],
                  notify_oep_reached: Callable[[int, int, bool], None],
                  poll_interval: float = 0.005,
-                 target_thread_only: bool = False) -> None:
+                 dense_poll_interval: Optional[float] = None) -> None:
         super().__init__(daemon=True)
         self.pid = pid
         self.image_base = image_base
         self.notify_oep_reached = notify_oep_reached
         self.poll_interval = poll_interval
-        self._ranges: List[Tuple[int, int]] = [(image_base + r.base,
-                                                image_base + r.base + r.size)
-                                               for r in text_section_ranges]
+        self.dense_poll_interval = (dense_poll_interval if dense_poll_interval
+                                    is not None else poll_interval)
+        self._ranges: List[Tuple[int, int]] = [
+            (image_base + r.base, image_base + r.base + r.size)
+            for r in executable_section_ranges
+        ]
         self._stop_event = threading.Event()
-        self._armed = threading.Event()
-        self._target_tid: Optional[int] = None
-        if not target_thread_only:
-            self._armed.set()
+        self._wake_event = threading.Event()
+        self._lock = threading.Lock()
+        self._priority_thread_ids: Set[int] = set()
+        self._dense_enabled = False
         self.found = threading.Event()
 
     def stop(self) -> None:
         self._stop_event.set()
-        self._armed.set()
+        self._wake_event.set()
 
-    def set_target_thread(self, thread_id: int) -> None:
-        """For target-thread mode: start polling only this thread."""
-        self._target_tid = thread_id
-        self._armed.set()
+    def add_priority_threads(self, thread_ids: Iterable[int]) -> None:
+        """Switch to dense polling and prioritize the given threads."""
+        with self._lock:
+            self._priority_thread_ids.update(thread_ids)
+            self._dense_enabled = bool(self._priority_thread_ids)
+        self._wake_event.set()
+
+    def _check_threads(self, thread_ids: Iterable[int]) -> bool:
+        for tid in thread_ids:
+            context = read_thread_context(tid)
+            if context is None:
+                continue
+            rip = int(context.Rip)
+            if any(start <= rip < end for start, end in self._ranges):
+                LOG.info(
+                    "First sampled RIP in original executable section: "
+                    "thread=%d RIP=%s (RVA=%s)", tid, hex(rip),
+                    hex(rip - self.image_base))
+                self.found.set()
+                self.notify_oep_reached(self.image_base, rip, False)
+                return True
+        return False
 
     def run(self) -> None:
-        self._armed.wait()
-        if self._stop_event.is_set():
-            return
+        last_full_scan = 0.0
         while not self._stop_event.is_set():
             try:
-                if self._target_tid is not None:
-                    thread_ids = [self._target_tid]
-                else:
-                    thread_ids = snapshot_thread_ids(self.pid)
+                thread_ids = snapshot_thread_ids(self.pid)
             except OSError:
                 return
-            for tid in thread_ids:
-                context = read_thread_context(tid)
-                if context is None:
-                    continue
-                rip = int(context.Rip)
-                if any(start <= rip < end for start, end in self._ranges):
-                    LOG.info(
-                        "First sampled RIP in .text: thread=%d RIP=%s (RVA=%s)",
-                        tid, hex(rip), hex(rip - self.image_base))
-                    self.found.set()
-                    self.notify_oep_reached(self.image_base, rip, False)
+            with self._lock:
+                dense = self._dense_enabled
+                priority_tids = self._priority_thread_ids.intersection(
+                    thread_ids)
+            if dense:
+                if self._check_threads(priority_tids):
                     return
-            self._stop_event.wait(self.poll_interval)
+                now = time.monotonic()
+                if now - last_full_scan >= self.poll_interval:
+                    last_full_scan = now
+                    other_tids = [
+                        tid for tid in thread_ids if tid not in priority_tids
+                    ]
+                    if self._check_threads(other_tids):
+                        return
+                interval = self.dense_poll_interval
+            else:
+                last_full_scan = time.monotonic()
+                if self._check_threads(thread_ids):
+                    return
+                interval = self.poll_interval
+            self._wake_event.wait(interval)
+            self._wake_event.clear()

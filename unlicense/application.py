@@ -2,15 +2,17 @@ import logging
 import os
 import sys
 import threading
-import time
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Set
 
 import fire  # type: ignore
+import lief
 
 from . import frida_exec, oep_polling, winlicense2, winlicense3
 from .dump_utils import dump_dotnet_assembly, dump_pe, get_section_ranges, interpreter_can_dump_pe, probe_text_sections
+from .lief_utils import lief_pe_sections
 from .logger import setup_logger
+from .process_control import MemoryRange
 from .version_detection import detect_winlicense_version
 
 # Supported Themida/WinLicense major versions
@@ -20,6 +22,43 @@ LOG = logging.getLogger("unlicense")
 
 def main() -> None:
     fire.Fire(run_unlicense)
+
+
+def _get_original_executable_sections(
+        pe_file_path: str,
+        text_section_ranges: List[MemoryRange]) -> List[MemoryRange]:
+    """All executable PE sections except the packer stub section holding the
+    packed entry point; probed .text sections are always included."""
+    binary = lief.PE.parse(pe_file_path)
+    if binary is None:
+        LOG.warning("Failed to parse PE '%s'; using probed .text sections",
+                    pe_file_path)
+        return list(text_section_ranges)
+    entry_point = binary.optional_header.addressof_entrypoint
+    text_ranges = [(r.base, r.base + r.size) for r in text_section_ranges]
+    ranges: List[MemoryRange] = []
+    seen_bases: Set[int] = set()
+    for section in lief_pe_sections(binary):
+        if not section.has_characteristic(
+                lief.PE.SECTION_CHARACTERISTICS.MEM_EXECUTE):
+            continue
+        va = section.virtual_address
+        size = max(section.virtual_size, section.sizeof_raw_data)
+        in_text = any(start <= va < end for start, end in text_ranges)
+        is_stub = (va <= entry_point < va + size
+                   or section.sizeof_raw_data == 0)
+        if is_stub and not in_text:
+            LOG.debug("Excluded packer stub section at (0x%x, 0x%x)", va, size)
+            continue
+        LOG.debug("Probed original executable section at (0x%x, 0x%x)", va,
+                  size)
+        ranges.append(MemoryRange(va, section.virtual_size or size, "r-x"))
+        seen_bases.add(va)
+    for text_range in text_section_ranges:
+        if text_range.base not in seen_bases:
+            ranges.append(text_range)
+            seen_bases.add(text_range.base)
+    return ranges
 
 
 def run_unlicense(
@@ -35,10 +74,12 @@ def run_unlicense(
     """
     Unpack executables protected with Themida/WinLicense 2.x and 3.x
 
-    OEP strategies (--oep_strategy): 'poll' (default, scan all threads),
-    'guard' (catch guard page exceptions), 'hook' (observe
-    NtProtectVirtualMemory and then poll the unpacking thread at high
-    frequency; for Themida 3.x when an earlier OEP capture is wanted).
+    OEP strategies (--oep_strategy): 'poll' (default, poll all threads for
+    the first execution of any original executable section), 'guard' (catch
+    guard page exceptions), 'hook' (detect the same way as 'poll'; observe
+    NtProtectVirtualMemory only to raise the polling density and prioritize
+    the calling threads, falling back to regular polling when nothing is
+    observed).
     """
     setup_logger(LOG, verbose)
 
@@ -82,14 +123,17 @@ def run_unlicense(
     if text_section_ranges is None:
         LOG.error("Failed to automatically detect .text section")
         sys.exit(4)
+    if oep_strategy == "guard":
+        oep_section_ranges = text_section_ranges
+    else:
+        oep_section_ranges = _get_original_executable_sections(
+            pe_to_dump, text_section_ranges)
 
     dumped_image_base = 0
     dumped_oep = 0
     is_dotnet = False
     process_frozen = False
     oep_reached = threading.Event()
-    hook_failed = threading.Event()
-    hook_failure_reason: Optional[str] = None
 
     def notify_oep_reached(image_base: int, oep: int, dotnet: bool) -> None:
         nonlocal dumped_image_base
@@ -100,38 +144,15 @@ def run_unlicense(
         is_dotnet = dotnet
         oep_reached.set()
 
-    def notify_hook_failed(message: str) -> None:
-        nonlocal hook_failure_reason
-        hook_failure_reason = message
-        hook_failed.set()
-
     # Spawn the packed executable and instrument it to find its OEP
     process_controller = frida_exec.spawn_and_instrument(
         pe_path,
-        text_section_ranges,
+        oep_section_ranges,
         notify_oep_reached,
-        oep_strategy=oep_strategy,
-        timeout=float(timeout),
-        notify_hook_failed=notify_hook_failed
-        if oep_strategy == "hook" else None)
+        oep_strategy=oep_strategy)
     try:
         # Block until OEP is reached
-        if oep_strategy == "hook":
-            # Hook mode reports its own explicit failures for both the
-            # unpack-done trigger and the targeted polling phase.
-            deadline = time.monotonic() + float(timeout) + \
-                frida_exec.HOOK_POLL_TIMEOUT + 5.0
-            while not oep_reached.is_set() and not hook_failed.is_set():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                oep_reached.wait(min(remaining, 0.1))
-            if hook_failed.is_set():
-                LOG.error("%s", hook_failure_reason)
-                sys.exit(4)
-            oep_found = oep_reached.is_set()
-        else:
-            oep_found = oep_reached.wait(float(timeout))
+        oep_found = oep_reached.wait(float(timeout))
         if not oep_found:
             LOG.error("Original entry point wasn't reached before timeout")
             sys.exit(4)
