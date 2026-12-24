@@ -69,17 +69,16 @@ def run_unlicense(
     force_oep: Optional[int] = None,
     target_version: Optional[int] = None,
     timeout: int = 10,
-    oep_strategy: str = "poll",
+    oep_strategy: str = "hook",
 ) -> None:
     """
     Unpack executables protected with Themida/WinLicense 2.x and 3.x
 
-    OEP strategies (--oep_strategy): 'poll' (default, poll all threads for
-    the first execution of any original executable section), 'guard' (catch
-    guard page exceptions), 'hook' (detect the same way as 'poll'; observe
-    NtProtectVirtualMemory only to raise the polling density and prioritize
-    the calling threads, falling back to regular polling when nothing is
-    observed).
+    OEP strategies (--oep_strategy): 'hook' (default, detect the same way as
+    'poll'; observe NtProtectVirtualMemory only to raise the polling density
+    and prioritize the calling threads, falling back to regular polling when
+    nothing is observed), 'poll' (poll all threads for the first execution of
+    any original executable section), 'guard' (catch guard page exceptions).
     """
     setup_logger(LOG, verbose)
 

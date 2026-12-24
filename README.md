@@ -54,12 +54,11 @@ SYNOPSIS
 DESCRIPTION
     Unpack executables protected with Themida/WinLicense 2.x and 3.x
 
-    OEP strategies (--oep_strategy): 'poll' (default, poll all threads for
-    the first execution of any original executable section), 'guard' (catch
-    guard page exceptions), 'hook' (detect the same way as 'poll'; observe
-    NtProtectVirtualMemory only to raise the polling density and prioritize
-    the calling threads, falling back to regular polling when nothing is
-    observed).
+    OEP strategies (--oep_strategy): 'hook' (default, detect the same way as
+    'poll'; observe NtProtectVirtualMemory only to raise the polling density
+    and prioritize the calling threads, falling back to regular polling when
+    nothing is observed), 'poll' (poll all threads for the first execution of
+    any original executable section), 'guard' (catch guard page exceptions).
 
 POSITIONAL ARGUMENTS
     PE_TO_DUMP
@@ -86,7 +85,7 @@ FLAGS
         Default: 10
     --oep_strategy=OEP_STRATEGY
         Type: str
-        Default: poll
+        Default: hook
 
 NOTES
     You can also use flags syntax for POSITIONAL ARGUMENTS
@@ -96,19 +95,20 @@ NOTES
 
 `--oep_strategy` selects how the original entry point is detected:
 
-* `poll` (default): scans all target threads from startup and stops the first
-  time one is sampled inside any original executable section of the main
-  module (EXEs only).
+* `hook` (default): detects the OEP the same way as `poll`: the first thread
+  whose RIP is sampled inside any original executable section of the main
+  module is the OEP. It additionally observes the main module's
+  `NtProtectVirtualMemory` calls without changing any page protection;
+  observed events that make part of those sections executable only raise the
+  sampling density and prioritize the calling threads (all threads are still
+  checked). If the observation fails or nothing matches, the regular-density
+  all-thread scan keeps running automatically, with no error and no need to
+  switch strategies (EXEs only).
+* `poll`: scans all target threads from startup and stops the first time one
+  is sampled inside any original executable section of the main module (EXEs
+  only).
 * `guard`: makes `.text` inaccessible and catches the first execution
   exception through a Frida exception handler.
-* `hook`: detects the OEP the same way as `poll`: the first thread whose RIP
-  is sampled inside any original executable section of the main module is the
-  OEP. It additionally observes the main module's `NtProtectVirtualMemory`
-  calls without changing any page protection; observed events that make part
-  of those sections executable only raise the sampling density and prioritize
-  the calling threads (all threads are still checked). If the observation
-  fails or nothing matches, the regular-density all-thread scan keeps running
-  automatically, with no error and no need to switch strategies (EXEs only).
 
 With `poll` and `hook`, the target process is frozen as a whole immediately
 after the OEP is reached, so it can be dumped before a target that exits on its

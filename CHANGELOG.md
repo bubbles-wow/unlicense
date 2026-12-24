@@ -6,7 +6,7 @@
 
 ### Changed
 - OEP polling (`poll` and `hook`) now matches any original executable PE section of the main module (excluding the packer stub section that holds the packed entry point) instead of only `.text`
-- Default OEP detection strategy is now `poll`; the previous `guard` strategy is still available via `--oep_strategy guard`
+- Default OEP detection strategy is now `hook` (was `poll`): it detects the OEP the same way as `poll`, while observed main-module `NtProtectVirtualMemory` calls only raise sampling density and prioritize the calling threads, falling back to the regular-density all-thread scan when observation fails; `poll` and `guard` are still available via `--oep_strategy`
 - In `poll` and `hook` modes, the whole target process is now suspended and frozen as soon as the OEP is reached, and all data needed for dumping (module and export tables included) is prefetched through Win32 APIs instead of Frida RPCs, so targets that exit on their own shortly after the OEP can still be dumped
 - In `poll` mode, the whole target process is now frozen once the OEP is reached and all memory reads, writes, protection changes, range lookups and module enumeration during dumping go through Win32 APIs (ReadProcessMemory/WriteProcessMemory/VirtualProtectEx/VirtualQueryEx), so the dump no longer depends on Frida RPCs on a suspended process
 
