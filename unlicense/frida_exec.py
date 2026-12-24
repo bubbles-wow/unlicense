@@ -397,6 +397,8 @@ class FridaProcessController(ProcessController):
     def terminate_process(self) -> None:
         if self._oep_watcher is not None:
             self._oep_watcher.stop()
+            # Resume a thread parked at the OEP before tearing down.
+            self._oep_watcher.release_thread()
         else:
             self._require_not_frozen("notify_dumping_finished")
             self._frida_rpc.notify_dumping_finished()
@@ -487,6 +489,7 @@ def spawn_and_instrument(
     oep_section_ranges: List[MemoryRange],
     notify_oep_reached: OepReachedCallback,
     oep_strategy: str = "guard",
+    park_oep_thread: bool = False,
 ) -> ProcessController:
     pid: int
     if pe_path.suffix == ".dll":
@@ -518,7 +521,8 @@ def spawn_and_instrument(
             hook_image_base,
             oep_section_ranges,
             notify_oep_reached,
-            dense_poll_interval=HOOK_DENSE_POLL_INTERVAL)
+            dense_poll_interval=HOOK_DENSE_POLL_INTERVAL,
+            park_oep_thread=park_oep_thread)
         hook_trigger = HookOepTrigger(oep_watcher, oep_section_ranges,
                                       hook_image_base)
     frida_js = resources.open_text("unlicense.resources", "frida.js").read()
@@ -539,8 +543,11 @@ def spawn_and_instrument(
                                pe_path.name)
         LOG.info("Resolved image base for '%s': %s", pe_path.name,
                  hex(image_base))
-        oep_watcher = TextOepWatcher(pid, image_base, oep_section_ranges,
-                                     notify_oep_reached)
+        oep_watcher = TextOepWatcher(pid,
+                                     image_base,
+                                     oep_section_ranges,
+                                     notify_oep_reached,
+                                     park_oep_thread=park_oep_thread)
         oep_watcher.start()
     elif oep_strategy == "hook":
         assert oep_watcher is not None

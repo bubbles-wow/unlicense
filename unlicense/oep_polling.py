@@ -20,12 +20,13 @@ TH32CS_SNAPTHREAD = 0x4
 TH32CS_SNAPMODULE = 0x8
 THREAD_GET_CONTEXT = 0x8
 THREAD_QUERY_INFORMATION = 0x40
+THREAD_SUSPEND_RESUME = 0x2
 PROCESS_SUSPEND_RESUME = 0x0800
 PROCESS_QUERY_INFORMATION = 0x0400
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 STILL_ACTIVE = 259
 IAT_POLL_INTERVAL = 0.02
-IAT_POLL_TIMEOUT = 1.5
+IAT_POLL_TIMEOUT = 10.0
 IAT_POLL_STABLE_SAMPLES = 3
 STATUS_NO_MORE_ENTRIES = 0x8000001A
 DENSITY_REPORT_INTERVAL = 5.0
@@ -131,6 +132,10 @@ kernel32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 kernel32.OpenThread.restype = wintypes.HANDLE
 kernel32.GetThreadContext.argtypes = [wintypes.HANDLE, ctypes.POINTER(CONTEXT)]
 kernel32.GetThreadContext.restype = wintypes.BOOL
+kernel32.SuspendThread.argtypes = [wintypes.HANDLE]
+kernel32.SuspendThread.restype = wintypes.DWORD
+kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
+kernel32.ResumeThread.restype = wintypes.DWORD
 kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 kernel32.OpenProcess.restype = wintypes.HANDLE
 kernel32.GetExitCodeProcess.argtypes = [
@@ -249,16 +254,14 @@ def iat_resolution_decision(
         stable_samples: int = IAT_POLL_STABLE_SAMPLES) -> str:
     """Decide whether sampled (shell stub count, resolved count) values settled.
 
+    Settled means the resolved count has not changed over the latest
+    `stable_samples` samples; shell stubs are only reported for observation.
     Returns 'freeze', 'timeout' or 'wait'.
     """
     if len(samples) >= stable_samples:
         recent = samples[-stable_samples:]
-        if len(set(recent)) == 1:
-            stubs, resolved = recent[-1]
-            initial_stubs, initial_resolved = samples[0]
-            if ((stubs == 0 or stubs < initial_stubs)
-                    and resolved >= initial_resolved):
-                return "freeze"
+        if len({resolved for _stubs, resolved in recent}) == 1:
+            return "freeze"
     if elapsed >= timeout:
         return "timeout"
     return "wait"
@@ -400,6 +403,33 @@ def wait_for_iat_resolution(process_controller: ProcessController,
         time.sleep(interval)
 
 
+def suspend_thread(tid: int) -> int:
+    """Suspend a thread, returning an open handle used to resume it later."""
+    handle = kernel32.OpenThread(THREAD_SUSPEND_RESUME, False, tid)
+    if not handle:
+        raise OSError(
+            f"OpenThread(THREAD_SUSPEND_RESUME) failed for tid {tid} "
+            f"(error {ctypes.get_last_error()})")
+    previous_count = kernel32.SuspendThread(handle)
+    if previous_count == 0xFFFFFFFF:
+        kernel32.CloseHandle(handle)
+        raise OSError(f"SuspendThread failed for tid {tid} "
+                      f"(error {ctypes.get_last_error()})")
+    LOG.info("Suspended thread %d at OEP (previous suspend count %d)", tid,
+             previous_count)
+    return int(handle)
+
+
+def resume_thread(handle: int) -> None:
+    """Resume a thread suspended by `suspend_thread` and close its handle."""
+    try:
+        if kernel32.ResumeThread(handle) == 0xFFFFFFFF:
+            LOG.warning("ResumeThread failed (error %d)",
+                        ctypes.get_last_error())
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _enumerate_process_thread_ids(pid: int) -> Optional[List[int]]:
     if _native_get_next_thread is None:
         return None
@@ -480,7 +510,8 @@ class TextOepWatcher(threading.Thread):
                  executable_section_ranges: List[MemoryRange],
                  notify_oep_reached: Callable[[int, int, bool], None],
                  poll_interval: float = 0.005,
-                 dense_poll_interval: Optional[float] = None) -> None:
+                 dense_poll_interval: Optional[float] = None,
+                 park_oep_thread: bool = False) -> None:
         super().__init__(daemon=True)
         self.pid = pid
         self.image_base = image_base
@@ -488,6 +519,7 @@ class TextOepWatcher(threading.Thread):
         self.poll_interval = poll_interval
         self.dense_poll_interval = (dense_poll_interval if dense_poll_interval
                                     is not None else poll_interval)
+        self.park_oep_thread = park_oep_thread
         self._ranges: List[Tuple[int, int]] = [
             (image_base + r.base, image_base + r.base + r.size)
             for r in executable_section_ranges
@@ -504,9 +536,18 @@ class TextOepWatcher(threading.Thread):
         self._next_base_sample = 0.0
         self._next_density_report = 0.0
         self.found = threading.Event()
+        # Handle of the OEP thread parked in `_check_thread`, resumed by
+        # `release_thread`.
+        self._parked_thread: Optional[int] = None
 
     def stop(self) -> None:
         self._stop_event.set()
+
+    def release_thread(self) -> None:
+        """Resume the OEP thread parked at detection (idempotent)."""
+        parked_thread, self._parked_thread = self._parked_thread, None
+        if parked_thread is not None:
+            resume_thread(parked_thread)
 
     def add_priority_threads(self, thread_ids: Iterable[int]) -> None:
         """Switch to dense polling and prioritize the given threads."""
@@ -524,6 +565,14 @@ class TextOepWatcher(threading.Thread):
                 "First sampled RIP in original executable section: "
                 "thread=%d RIP=%s (RVA=%s)", tid, hex(rip),
                 hex(rip - self.image_base))
+            # Park the thread at the OEP so the target stops initializing
+            # while its remaining threads finish resolving imports.
+            if self.park_oep_thread:
+                try:
+                    self._parked_thread = suspend_thread(tid)
+                except OSError as exc:
+                    LOG.warning("Failed to suspend OEP thread %d: %s", tid,
+                                exc)
             self.found.set()
             self.notify_oep_reached(self.image_base, rip, False)
             return True

@@ -148,7 +148,8 @@ def run_unlicense(
         pe_path,
         oep_section_ranges,
         notify_oep_reached,
-        oep_strategy=oep_strategy)
+        oep_strategy=oep_strategy,
+        park_oep_thread=target_version == 3)
     try:
         # Block until OEP is reached
         oep_found = oep_reached.wait(float(timeout))
@@ -187,9 +188,11 @@ def run_unlicense(
                                         text_section_range)
         elif target_version == 3:
             if oep_strategy in ("poll", "hook"):
-                # Let the target keep resolving its IAT for a bounded time
-                # so a completed import snapshot is frozen, then fetch
-                # everything through Win32 APIs only.
+                # The thread that reached the OEP is already parked by the
+                # watcher; let the remaining threads keep resolving the IAT
+                # until it settles (or the bounded wait times out), then
+                # freeze the whole process and fetch everything through Win32
+                # APIs only.
                 try:
                     oep_polling.wait_for_iat_resolution(
                         process_controller, dumped_image_base, section_ranges,
