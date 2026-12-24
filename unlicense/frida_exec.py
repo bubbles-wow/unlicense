@@ -1,6 +1,8 @@
 import ctypes
 import functools
 import logging
+import threading
+import time
 from ctypes import wintypes
 from importlib import resources
 from pathlib import Path
@@ -412,10 +414,93 @@ def _str_to_architecture(frida_arch: str) -> Architecture:
     raise ValueError
 
 
-def spawn_and_instrument(pe_path: Path,
-                         text_section_ranges: List[MemoryRange],
-                         notify_oep_reached: OepReachedCallback,
-                         oep_strategy: str = "guard") -> ProcessController:
+HOOK_SILENCE_SECONDS = 0.3
+HOOK_POLL_INTERVAL = 0.0005
+HOOK_POLL_TIMEOUT = 30.0
+
+
+class HookOepTrigger:
+    """Tracks main-module NtProtectVirtualMemory events reported by frida.js.
+
+    Once .text has been marked executable and the main module has seen no
+    protection change for HOOK_SILENCE_SECONDS, arms the watcher to poll only
+    the unpacking thread.
+    """
+
+    def __init__(self, watcher: TextOepWatcher, text_start: int,
+                 timeout: float, notify_failed: Callable[[str], None]) -> None:
+        self._watcher = watcher
+        self._text_start = text_start
+        self._timeout = timeout
+        self._notify_failed = notify_failed
+        self._condition = threading.Condition()
+        self._last_event_time: Optional[float] = None
+        self._last_thread_id: Optional[int] = None
+        self._saw_text_executable = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def on_protect_event(self, payload: Dict[str, Any]) -> None:
+        base = int(payload['BASE'], 16)
+        size = int(payload['SIZE'])
+        new_protect = int(payload['NEW']) & 0xFF
+        thread_id = int(payload['TID'])
+        covers_text = base <= self._text_start < base + size
+        with self._condition:
+            self._last_event_time = time.monotonic()
+            self._last_thread_id = thread_id
+            if covers_text and new_protect in _EXECUTABLE_PROTECTIONS:
+                self._saw_text_executable = True
+            self._condition.notify_all()
+
+    def _run(self) -> None:
+        trigger_tid: Optional[int] = None
+        deadline = time.monotonic() + self._timeout
+        with self._condition:
+            while trigger_tid is None:
+                now = time.monotonic()
+                if now >= deadline:
+                    break
+                if (self._saw_text_executable
+                        and self._last_event_time is not None
+                        and self._last_thread_id is not None):
+                    quiet = now - self._last_event_time
+                    if quiet >= HOOK_SILENCE_SECONDS:
+                        trigger_tid = self._last_thread_id
+                        break
+                    self._condition.wait(
+                        min(HOOK_SILENCE_SECONDS - quiet, deadline - now))
+                else:
+                    self._condition.wait(deadline - now)
+        if trigger_tid is None:
+            self._notify_failed(
+                f"The OEP hook trigger was not observed within "
+                f"{self._timeout:g}s (the target does not exhibit the "
+                "expected Themida 3.x unpacking pattern); try "
+                "--oep_strategy poll")
+            return
+        LOG.info(
+            "OEP hook trigger: .text marked executable and main module "
+            "quiet for %.0fms; polling thread %d", HOOK_SILENCE_SECONDS * 1000,
+            trigger_tid)
+        self._watcher.set_target_thread(trigger_tid)
+        if not self._watcher.found.wait(HOOK_POLL_TIMEOUT):
+            self._notify_failed(
+                f"Targeted OEP polling of thread {trigger_tid} did not "
+                f"reach .text within {HOOK_POLL_TIMEOUT:g}s; try "
+                "--oep_strategy poll")
+
+
+def spawn_and_instrument(
+    pe_path: Path,
+    text_section_ranges: List[MemoryRange],
+    notify_oep_reached: OepReachedCallback,
+    oep_strategy: str = "guard",
+    timeout: float = 10.0,
+    notify_hook_failed: Optional[Callable[[str], None]] = None
+) -> ProcessController:
     pid: int
     if pe_path.suffix == ".dll":
         # Use `rundll32` to load the DLL
@@ -429,15 +514,36 @@ def spawn_and_instrument(pe_path: Path,
     main_module_name = pe_path.name
     session = frida.attach(pid)
     session.on('detached', _on_session_detached)
+    oep_watcher: Optional[TextOepWatcher] = None
+    hook_trigger: Optional[HookOepTrigger] = None
+    if oep_strategy == "hook":
+        module_info = next(((base, size)
+                            for name, base, size in _enumerate_modules(pid)
+                            if name.lower() == pe_path.name.lower()), None)
+        if module_info is None:
+            raise RuntimeError("Failed to find base address of module '%s'" %
+                               pe_path.name)
+        hook_image_base, _module_size = module_info
+        LOG.info("Resolved image base for '%s': %s", pe_path.name,
+                 hex(hook_image_base))
+        oep_watcher = TextOepWatcher(pid,
+                                     hook_image_base,
+                                     text_section_ranges,
+                                     notify_oep_reached,
+                                     poll_interval=HOOK_POLL_INTERVAL,
+                                     target_thread_only=True)
+        hook_trigger = HookOepTrigger(
+            oep_watcher, hook_image_base + text_section_ranges[0].base,
+            timeout, notify_hook_failed
+            or (lambda message: LOG.error("%s", message)))
     frida_js = resources.open_text("unlicense.resources", "frida.js").read()
     script = session.create_script(frida_js)
     on_message_callback = functools.partial(_frida_callback,
-                                            notify_oep_reached)
+                                            notify_oep_reached, hook_trigger)
     script.on('message', on_message_callback)
     script.load()
 
     frida_rpc = script.exports
-    oep_watcher: Optional[TextOepWatcher] = None
     if oep_strategy == "poll":
         try:
             image_base = get_remote_module_base(pid, pe_path.name)
@@ -451,6 +557,14 @@ def spawn_and_instrument(pe_path: Path,
         oep_watcher = TextOepWatcher(pid, image_base, text_section_ranges,
                                      notify_oep_reached)
         oep_watcher.start()
+    elif oep_strategy == "hook":
+        assert oep_watcher is not None
+        assert hook_trigger is not None
+        frida_rpc.setup_oep_tracing(pe_path.name,
+                                    [[r.base, r.size]
+                                     for r in text_section_ranges], "hook")
+        oep_watcher.start()
+        hook_trigger.start()
     else:
         frida_rpc.setup_oep_tracing(pe_path.name,
                                     [[r.base, r.size]
@@ -469,6 +583,7 @@ def _on_session_detached(reason: str, crash: Any = None) -> None:
 
 
 def _frida_callback(notify_oep_reached: OepReachedCallback,
+                    hook_trigger: Optional[HookOepTrigger],
                     message: Dict[str, Any], _data: Any) -> None:
     msg_type = message['type']
     if msg_type == 'error':
@@ -479,6 +594,10 @@ def _frida_callback(notify_oep_reached: OepReachedCallback,
     if msg_type == 'send':
         payload = message['payload']
         event = payload.get('event', '')
+        if event == 'oep_hook_protect':
+            if hook_trigger is not None:
+                hook_trigger.on_protect_event(payload)
+            return
         if event == 'oep_reached':
             # Note: We cannot use RPCs in `on_message` callbacks, so we have to
             # delay the actual dumping.

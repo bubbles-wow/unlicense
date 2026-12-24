@@ -54,6 +54,11 @@ SYNOPSIS
 DESCRIPTION
     Unpack executables protected with Themida/WinLicense 2.x and 3.x
 
+    OEP strategies (--oep_strategy): 'poll' (default, scan all threads),
+    'guard' (catch guard page exceptions), 'hook' (observe
+    NtProtectVirtualMemory and then poll the unpacking thread at high
+    frequency; for Themida 3.x when an earlier OEP capture is wanted).
+
 POSITIONAL ARGUMENTS
     PE_TO_DUMP
         Type: str
@@ -84,3 +89,20 @@ FLAGS
 NOTES
     You can also use flags syntax for POSITIONAL ARGUMENTS
 ```
+
+#### OEP detection strategies
+
+`--oep_strategy` selects how the original entry point is detected:
+
+* `poll` (default): scans all target threads from startup and stops the first
+  time one is sampled inside `.text` (EXEs only).
+* `guard`: makes `.text` inaccessible and catches the first execution
+  exception through a Frida exception handler.
+* `hook`: intended for Themida 3.x when an earlier OEP capture is wanted. It
+  observes the main module's `NtProtectVirtualMemory` calls without changing
+  any page protection; once `.text` has been marked executable and those calls
+  have been quiet for 300 ms, it polls only the unpacking thread at high
+  frequency until its RIP enters `.text` (EXEs only). If the expected
+  unpacking pattern is not observed within `--timeout`, or the targeted thread
+  does not enter `.text` within 30 seconds, it fails with an error
+  recommending `--oep_strategy poll` (there is no silent fallback).

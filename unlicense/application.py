@@ -2,6 +2,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -33,6 +34,11 @@ def run_unlicense(
 ) -> None:
     """
     Unpack executables protected with Themida/WinLicense 2.x and 3.x
+
+    OEP strategies (--oep_strategy): 'poll' (default, scan all threads),
+    'guard' (catch guard page exceptions), 'hook' (observe
+    NtProtectVirtualMemory and then poll the unpacking thread at high
+    frequency; for Themida 3.x when an earlier OEP capture is wanted).
     """
     setup_logger(LOG, verbose)
 
@@ -61,13 +67,14 @@ def run_unlicense(
                   "This is most likely a 32 vs 64 bit mismatch.")
         sys.exit(3)
 
-    if oep_strategy not in ("guard", "poll"):
+    if oep_strategy not in ("guard", "poll", "hook"):
         LOG.error(
             "Invalid OEP detection strategy: '%s' "
-            "(expected 'guard' or 'poll')", oep_strategy)
+            "(expected 'guard', 'poll' or 'hook')", oep_strategy)
         sys.exit(2)
-    if oep_strategy == "poll" and pe_path.suffix.lower() == ".dll":
-        LOG.error("The 'poll' OEP detection strategy only supports EXE files")
+    if (oep_strategy in ("poll", "hook") and pe_path.suffix.lower() == ".dll"):
+        LOG.error("The '%s' OEP detection strategy only supports EXE files",
+                  oep_strategy)
         sys.exit(2)
 
     section_ranges = get_section_ranges(pe_to_dump)
@@ -81,6 +88,8 @@ def run_unlicense(
     is_dotnet = False
     process_frozen = False
     oep_reached = threading.Event()
+    hook_failed = threading.Event()
+    hook_failure_reason: Optional[str] = None
 
     def notify_oep_reached(image_base: int, oep: int, dotnet: bool) -> None:
         nonlocal dumped_image_base
@@ -91,15 +100,39 @@ def run_unlicense(
         is_dotnet = dotnet
         oep_reached.set()
 
+    def notify_hook_failed(message: str) -> None:
+        nonlocal hook_failure_reason
+        hook_failure_reason = message
+        hook_failed.set()
+
     # Spawn the packed executable and instrument it to find its OEP
     process_controller = frida_exec.spawn_and_instrument(
         pe_path,
         text_section_ranges,
         notify_oep_reached,
-        oep_strategy=oep_strategy)
+        oep_strategy=oep_strategy,
+        timeout=float(timeout),
+        notify_hook_failed=notify_hook_failed
+        if oep_strategy == "hook" else None)
     try:
         # Block until OEP is reached
-        if not oep_reached.wait(float(timeout)):
+        if oep_strategy == "hook":
+            # Hook mode reports its own explicit failures for both the
+            # unpack-done trigger and the targeted polling phase.
+            deadline = time.monotonic() + float(timeout) + \
+                frida_exec.HOOK_POLL_TIMEOUT + 5.0
+            while not oep_reached.is_set() and not hook_failed.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                oep_reached.wait(min(remaining, 0.1))
+            if hook_failed.is_set():
+                LOG.error("%s", hook_failure_reason)
+                sys.exit(4)
+            oep_found = oep_reached.is_set()
+        else:
+            oep_found = oep_reached.wait(float(timeout))
+        if not oep_found:
             LOG.error("Original entry point wasn't reached before timeout")
             sys.exit(4)
 
@@ -133,7 +166,7 @@ def run_unlicense(
                                         dumped_image_base, dumped_oep,
                                         text_section_range)
         elif target_version == 3:
-            if oep_strategy == "poll":
+            if oep_strategy in ("poll", "hook"):
                 # Everything the dumping code needs over Frida is fetched
                 # now, then the whole process is frozen for the rest of the
                 # dump (all further memory access goes through Win32 APIs).

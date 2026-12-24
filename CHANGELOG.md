@@ -1,6 +1,9 @@
 # Changelog
 
 ## [Unreleased]
+### Added
+- Add a `hook` OEP detection strategy (`--oep_strategy hook`): observes main-module `NtProtectVirtualMemory` calls without altering page protections, then polls only the unpacking thread at high frequency once `.text` is marked executable and those calls have been quiet for 300 ms. Intended for Themida 3.x targets when an earlier OEP capture is wanted; fails with an explicit error recommending `poll` if the unpacking pattern is not observed
+
 ### Changed
 - Default OEP detection strategy is now `poll`; the previous `guard` strategy is still available via `--oep_strategy guard`
 - In `poll` mode, the whole target process is now frozen once the OEP is reached and all memory reads, writes, protection changes, range lookups and module enumeration during dumping go through Win32 APIs (ReadProcessMemory/WriteProcessMemory/VirtualProtectEx/VirtualQueryEx), so the dump no longer depends on Frida RPCs on a suspended process

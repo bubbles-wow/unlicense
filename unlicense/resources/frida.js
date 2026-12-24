@@ -227,9 +227,73 @@ function skipDllEntryPoint(exceptionCtx) {
     }
 }
 
+// Observed for the `hook` OEP strategy: report main-module protection
+// changes without touching any page protection.
+function setupOepHook(moduleName) {
+    let dumpedModule = Process.findModuleByName(moduleName);
+    if (dumpedModule == null && Process.mainModule != null) {
+        dumpedModule = Process.mainModule;
+    }
+    if (dumpedModule == null) {
+        log(`Cannot resolve module "${moduleName}" for OEP hook`);
+        return;
+    }
+
+    const moduleBase = dumpedModule.base;
+    const moduleEnd = dumpedModule.base.add(dumpedModule.size);
+    const ntProtectVirtualMemory = Module.findExportByName('ntdll', 'NtProtectVirtualMemory');
+    if (ntProtectVirtualMemory == null) {
+        log("Cannot find ntdll!NtProtectVirtualMemory for OEP hook");
+        return;
+    }
+
+    const listener = Interceptor.attach(ntProtectVirtualMemory, {
+        onEnter: function (args) {
+            const addr = args[1].readPointer();
+            if (addr.compare(moduleBase) < 0 || addr.compare(moduleEnd) >= 0) {
+                return;
+            }
+            // Save the output pointer so the old protection can be read on leave.
+            this.hookProtectedRange = {
+                tid: this.threadId,
+                base: addr,
+                size: args[2].readPointer().toUInt32(),
+                newProtect: args[3].toUInt32(),
+                oldProtectPtr: args[4]
+            };
+        },
+        onLeave: function (_retval) {
+            if (this.hookProtectedRange == null) {
+                return;
+            }
+            const range = this.hookProtectedRange;
+            let oldProtect = 0;
+            try {
+                oldProtect = range.oldProtectPtr.readU32();
+            } catch (_e) {
+                // Keep 0 when the old protection cannot be read.
+            }
+            send({
+                'event': 'oep_hook_protect',
+                'TID': range.tid,
+                'BASE': range.base.toString(),
+                'SIZE': range.size,
+                'OLD': oldProtect,
+                'NEW': range.newProtect
+            });
+        }
+    });
+    oepTracingListeners.push(listener);
+    log(`OEP hook observer installed for "${moduleName}"`);
+}
+
 // Define available RPCs
 rpc.exports = {
-    setupOepTracing: function (moduleName, expectedOepRanges) {
+    setupOepTracing: function (moduleName, expectedOepRanges, strategy) {
+        if (strategy === 'hook') {
+            setupOepHook(moduleName);
+            return;
+        }
         log(`Setting up OEP tracing for "${moduleName}"`);
 
         let targetIsDll = moduleName.endsWith(".dll");

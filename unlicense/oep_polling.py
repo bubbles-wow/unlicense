@@ -233,7 +233,8 @@ class TextOepWatcher(threading.Thread):
                  image_base: int,
                  text_section_ranges: List[MemoryRange],
                  notify_oep_reached: Callable[[int, int, bool], None],
-                 poll_interval: float = 0.005) -> None:
+                 poll_interval: float = 0.005,
+                 target_thread_only: bool = False) -> None:
         super().__init__(daemon=True)
         self.pid = pid
         self.image_base = image_base
@@ -243,14 +244,31 @@ class TextOepWatcher(threading.Thread):
                                                 image_base + r.base + r.size)
                                                for r in text_section_ranges]
         self._stop_event = threading.Event()
+        self._armed = threading.Event()
+        self._target_tid: Optional[int] = None
+        if not target_thread_only:
+            self._armed.set()
+        self.found = threading.Event()
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._armed.set()
+
+    def set_target_thread(self, thread_id: int) -> None:
+        """For target-thread mode: start polling only this thread."""
+        self._target_tid = thread_id
+        self._armed.set()
 
     def run(self) -> None:
+        self._armed.wait()
+        if self._stop_event.is_set():
+            return
         while not self._stop_event.is_set():
             try:
-                thread_ids = snapshot_thread_ids(self.pid)
+                if self._target_tid is not None:
+                    thread_ids = [self._target_tid]
+                else:
+                    thread_ids = snapshot_thread_ids(self.pid)
             except OSError:
                 return
             for tid in thread_ids:
@@ -262,6 +280,7 @@ class TextOepWatcher(threading.Thread):
                     LOG.info(
                         "First sampled RIP in .text: thread=%d RIP=%s (RVA=%s)",
                         tid, hex(rip), hex(rip - self.image_base))
+                    self.found.set()
                     self.notify_oep_reached(self.image_base, rip, False)
                     return
             self._stop_event.wait(self.poll_interval)
