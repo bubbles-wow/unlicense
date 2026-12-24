@@ -167,14 +167,14 @@ def run_unlicense(
                                         text_section_range)
         elif target_version == 3:
             if oep_strategy in ("poll", "hook"):
-                # Everything the dumping code needs over Frida is fetched
-                # now, then the whole process is frozen for the rest of the
-                # dump (all further memory access goes through Win32 APIs).
-                process_controller.preload_frida_data()
+                # Freeze the target as soon as the OEP is reached so it
+                # cannot exit on its own, then fetch everything the dumping
+                # code needs through Win32 APIs only.
                 oep_polling.suspend_process(process_controller.pid)
                 process_frozen = True
                 process_controller.set_frozen(True)
                 LOG.info("Process frozen at OEP")
+                process_controller.preload_external_data()
             winlicense3.fix_and_dump_pe(process_controller, pe_to_dump,
                                         dumped_image_base, dumped_oep,
                                         section_ranges, text_section_range)

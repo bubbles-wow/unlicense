@@ -106,3 +106,8 @@ NOTES
   unpacking pattern is not observed within `--timeout`, or the targeted thread
   does not enter `.text` within 30 seconds, it fails with an error
   recommending `--oep_strategy poll` (there is no silent fallback).
+
+With `poll` and `hook`, the target process is frozen as a whole immediately
+after the OEP is reached, so it can be dumped before a target that exits on its
+own shortly after the OEP terminates itself; all frozen-phase data is
+prefetched and read through Win32 APIs instead of Frida RPCs.

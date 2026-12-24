@@ -111,6 +111,12 @@ class ProcessController(abc.ABC):
         Frida RPCs cannot be used on a suspended process. No-op by default.
         """
 
+    def preload_external_data(self) -> None:
+        """
+        Prefetch the same data as `preload_frida_data` through external
+        Win32 reads instead of Frida RPCs. No-op by default.
+        """
+
     @property
     def main_module_ranges(self) -> List[MemoryRange]:
         # Lazily load ranges on first request (after OEP has been reached)

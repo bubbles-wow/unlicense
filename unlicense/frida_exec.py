@@ -11,6 +11,7 @@ from typing import (List, Callable, Dict, Any, Optional, Tuple)
 import frida
 import frida.core
 
+from .external_exports import enumerate_external_exports
 from .oep_polling import TextOepWatcher, get_remote_module_base, _enumerate_modules
 from .process_control import (ProcessController, Architecture, MemoryRange,
                               ProcessControllerException,
@@ -176,6 +177,31 @@ class FridaProcessController(ProcessController):
             address = int(exit_process_addr, 16)
             by_name.setdefault(("kernel32.dll", "exitprocess"), address)
             by_short_name.setdefault("exitprocess", address)
+        self._export_by_name_cache = by_name
+        self._export_by_short_name_cache = by_short_name
+
+    def preload_external_data(self) -> None:
+        # Build the caches the frozen dumping code needs using only Win32
+        # reads, since Frida RPCs cannot be served on a suspended process.
+        _modules, exports = enumerate_external_exports(
+            self.pid, self.read_process_memory)
+        main_module = self.main_module_name.lower()
+        exports_by_address: Dict[int, Dict[str, Any]] = {}
+        by_name: Dict[Tuple[str, str], int] = {}
+        by_short_name: Dict[str, int] = {}
+        for module_name, export_name, address in exports:
+            module_key = module_name.lower()
+            export_key = export_name.lower()
+            by_name.setdefault((module_key, export_key), address)
+            by_short_name.setdefault(export_key, address)
+            if module_key != main_module:
+                exports_by_address.setdefault(
+                    address, {
+                        "type": "function",
+                        "name": export_name,
+                        "address": hex(address),
+                    })
+        self._exported_functions_cache = exports_by_address
         self._export_by_name_cache = by_name
         self._export_by_short_name_cache = by_short_name
 
