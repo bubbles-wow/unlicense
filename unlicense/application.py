@@ -187,17 +187,29 @@ def run_unlicense(
                                         text_section_range)
         elif target_version == 3:
             if oep_strategy in ("poll", "hook"):
-                # Freeze the target as soon as the OEP is reached so it
-                # cannot exit on its own, then fetch everything the dumping
-                # code needs through Win32 APIs only.
+                # Let the target keep resolving its IAT for a bounded time
+                # so a completed import snapshot is frozen, then fetch
+                # everything through Win32 APIs only.
+                try:
+                    oep_polling.wait_for_iat_resolution(
+                        process_controller, dumped_image_base, section_ranges,
+                        oep_section_ranges)
+                except oep_polling.TargetProcessTerminatedError as exc:
+                    LOG.error("%s", exc)
+                    sys.exit(5)
                 oep_polling.suspend_process(process_controller.pid)
                 process_frozen = True
                 process_controller.set_frozen(True)
                 LOG.info("Process frozen at OEP")
                 process_controller.preload_external_data()
-            winlicense3.fix_and_dump_pe(process_controller, pe_to_dump,
-                                        dumped_image_base, dumped_oep,
-                                        section_ranges, text_section_range)
+            winlicense3.fix_and_dump_pe(process_controller,
+                                        pe_to_dump,
+                                        dumped_image_base,
+                                        dumped_oep,
+                                        section_ranges,
+                                        text_section_range,
+                                        oep_section_ranges=oep_section_ranges,
+                                        skip_oep_fix=force_oep is not None)
     finally:
         if process_frozen:
             try:

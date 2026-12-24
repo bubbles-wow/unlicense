@@ -1,11 +1,18 @@
 import ctypes
 import logging
+import struct
 import threading
 import time
 from ctypes import wintypes
-from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
+from typing import (Callable, Dict, Iterable, List, Optional, Sequence, Set,
+                    Tuple)
 
-from .process_control import MemoryRange
+from .process_control import (MemoryRange, ProcessController,
+                              ProcessControllerException,
+                              ReadProcessMemoryError, QueryProcessMemoryError)
+from .winlicense3 import (MIN_IAT_SLOTS, _count_iat_slots,
+                          _extend_iat_candidate, _is_pointer_like,
+                          _scan_pointer_run_candidates)
 
 LOG = logging.getLogger(__name__)
 
@@ -15,6 +22,11 @@ THREAD_GET_CONTEXT = 0x8
 THREAD_QUERY_INFORMATION = 0x40
 PROCESS_SUSPEND_RESUME = 0x0800
 PROCESS_QUERY_INFORMATION = 0x0400
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+STILL_ACTIVE = 259
+IAT_POLL_INTERVAL = 0.02
+IAT_POLL_TIMEOUT = 1.5
+IAT_POLL_STABLE_SAMPLES = 3
 STATUS_NO_MORE_ENTRIES = 0x8000001A
 DENSITY_REPORT_INTERVAL = 5.0
 CONTEXT_AMD64 = 0x100000
@@ -121,6 +133,10 @@ kernel32.GetThreadContext.argtypes = [wintypes.HANDLE, ctypes.POINTER(CONTEXT)]
 kernel32.GetThreadContext.restype = wintypes.BOOL
 kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.GetExitCodeProcess.argtypes = [
+    wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)
+]
+kernel32.GetExitCodeProcess.restype = wintypes.BOOL
 kernel32.GetThreadId.argtypes = [wintypes.HANDLE]
 kernel32.GetThreadId.restype = wintypes.DWORD
 
@@ -206,6 +222,182 @@ def resume_process(pid: int) -> None:
                           f"(status 0x{status & 0xffffffff:08x})")
     finally:
         kernel32.CloseHandle(handle)
+
+
+class TargetProcessTerminatedError(Exception):
+    pass
+
+
+def is_process_alive(pid: int) -> bool:
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False,
+                                  pid)
+    if not handle:
+        return False
+    try:
+        exit_code = wintypes.DWORD(0)
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return False
+        return exit_code.value == STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def iat_resolution_decision(
+        samples: Sequence[Tuple[int, int]],
+        elapsed: float,
+        timeout: float = IAT_POLL_TIMEOUT,
+        stable_samples: int = IAT_POLL_STABLE_SAMPLES) -> str:
+    """Decide whether sampled (shell stub count, resolved count) values settled.
+
+    Returns 'freeze', 'timeout' or 'wait'.
+    """
+    if len(samples) >= stable_samples:
+        recent = samples[-stable_samples:]
+        if len(set(recent)) == 1:
+            stubs, resolved = recent[-1]
+            initial_stubs, initial_resolved = samples[0]
+            if ((stubs == 0 or stubs < initial_stubs)
+                    and resolved >= initial_resolved):
+                return "freeze"
+    if elapsed >= timeout:
+        return "timeout"
+    return "wait"
+
+
+def _probe_iat_poll_window(
+        process_controller: ProcessController, image_base: int,
+        section_ranges: List[MemoryRange],
+        original_exec_ranges: List[MemoryRange]) -> Optional[MemoryRange]:
+    pointer_size = process_controller.pointer_size
+    page_size = process_controller.page_size
+    minimum_bytes = MIN_IAT_SLOTS * pointer_size
+    best: Optional[MemoryRange] = None
+    best_slots = 0
+    for section_range in section_ranges:
+        section_start = image_base + section_range.base
+        section_end = section_start + section_range.size
+        if any(r.base < section_range.base +
+               section_range.size and section_range.base < r.base + r.size
+               for r in original_exec_ranges):
+            continue
+        size = min(page_size, section_range.size)
+        if size < minimum_bytes:
+            continue
+        try:
+            data = process_controller.read_process_memory(section_start, size)
+        except (ProcessControllerException, OSError) as exc:
+            if not is_process_alive(process_controller.pid):
+                raise TargetProcessTerminatedError(
+                    f"Target process {process_controller.pid} terminated "
+                    f"while locating the IAT window: {exc}") from exc
+            continue
+        for start_offset, _end_slot in _scan_pointer_run_candidates(
+                data, {}, pointer_size):
+            grown = _extend_iat_candidate(process_controller, data,
+                                          section_start, start_offset,
+                                          section_end, {})
+            slot_count = _count_iat_slots(grown, start_offset, {},
+                                          pointer_size)
+            if slot_count < MIN_IAT_SLOTS or slot_count <= best_slots:
+                continue
+            best_slots = slot_count
+            best = MemoryRange(section_start + start_offset,
+                               slot_count * pointer_size,
+                               section_range.protection)
+    return best
+
+
+def _sample_iat_window(
+        process_controller: ProcessController, window: MemoryRange,
+        image_base: int, image_size: int,
+        original_exec_ranges: List[MemoryRange]) -> Tuple[int, int]:
+    pointer_size = process_controller.pointer_size
+    data = process_controller.read_process_memory(window.base, window.size)
+    pointer_format = "<Q" if pointer_size == 8 else "<I"
+    image_end = image_base + image_size
+    shell_stubs = 0
+    resolved = 0
+    for offset in range(0, len(data) - pointer_size + 1, pointer_size):
+        value = struct.unpack_from(pointer_format, data, offset)[0]
+        if value == 0:
+            continue
+        if image_base <= value < image_end:
+            rva = value - image_base
+            in_original = any(r.base <= rva < r.base + r.size
+                              for r in original_exec_ranges)
+            if not in_original:
+                shell_stubs += 1
+            continue
+        if _is_pointer_like(value, pointer_size, {}):
+            resolved += 1
+    return shell_stubs, resolved
+
+
+def wait_for_iat_resolution(process_controller: ProcessController,
+                            image_base: int,
+                            section_ranges: List[MemoryRange],
+                            original_exec_ranges: Optional[
+                                List[MemoryRange]] = None,
+                            timeout: float = IAT_POLL_TIMEOUT,
+                            interval: float = IAT_POLL_INTERVAL) -> str:
+    """Poll the IAT candidate window until it settles or `timeout` expires."""
+    exec_ranges = original_exec_ranges or []
+    started = time.perf_counter()
+    window = _probe_iat_poll_window(process_controller, image_base,
+                                    section_ranges, exec_ranges)
+    if window is None:
+        if not is_process_alive(process_controller.pid):
+            raise TargetProcessTerminatedError(
+                f"Target process {process_controller.pid} terminated "
+                "while waiting for its IAT to finish resolving")
+        LOG.info("No IAT candidate window found; freezing at OEP directly")
+        return "none"
+    image_size = max((r.base + r.size for r in section_ranges), default=0)
+    samples: List[Tuple[int, int]] = []
+    while True:
+        try:
+            sample = _sample_iat_window(process_controller, window, image_base,
+                                        image_size, exec_ranges)
+        except (ProcessControllerException, OSError) as exc:
+            if not is_process_alive(process_controller.pid):
+                raise TargetProcessTerminatedError(
+                    f"Target process {process_controller.pid} terminated "
+                    f"while waiting for its IAT to finish resolving: "
+                    f"{exc}") from exc
+            LOG.debug("IAT resolution poll read failed: %s", exc)
+        else:
+            if not samples or samples[-1] != sample:
+                LOG.debug(
+                    "IAT resolution sample: shell_stubs=%d resolved=%d "
+                    "(window=%s-%s)", sample[0], sample[1], hex(window.base),
+                    hex(window.base + window.size))
+            samples.append(sample)
+        elapsed = time.perf_counter() - started
+        decision = iat_resolution_decision(samples, elapsed, timeout)
+        if decision in ("freeze", "timeout"):
+            if not is_process_alive(process_controller.pid):
+                raise TargetProcessTerminatedError(
+                    f"Target process {process_controller.pid} terminated "
+                    "while waiting for its IAT to finish resolving")
+            if decision == "freeze":
+                first = samples[0]
+                last = samples[-1]
+                LOG.info(
+                    "IAT resolution settled before freezing after %.3fs: "
+                    "shell stubs %d -> %d, resolved %d -> %d", elapsed,
+                    first[0], last[0], first[1], last[1])
+                return "freeze"
+            last = samples[-1] if samples else (-1, -1)
+            LOG.warning(
+                "IAT resolution did not settle within %.2fs; freezing at OEP "
+                "anyway (shell stubs=%d, resolved=%d)", elapsed, last[0],
+                last[1])
+            return "timeout"
+        if not is_process_alive(process_controller.pid):
+            raise TargetProcessTerminatedError(
+                f"Target process {process_controller.pid} terminated "
+                "while waiting for its IAT to finish resolving")
+        time.sleep(interval)
 
 
 def _enumerate_process_thread_ids(pid: int) -> Optional[List[int]]:
