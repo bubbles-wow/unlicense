@@ -110,12 +110,13 @@ NOTES
 * `guard`: makes `.text` inaccessible and catches the first execution
   exception through a Frida exception handler.
 
-With `poll` and `hook`, the target process is frozen as a whole after a bounded
-poll (up to ~1.5s) of the IAT candidate window shows shell stubs have stopped
-resolving (or the wait times out), so the frozen snapshot has resolved imports
-and the target can still be dumped before a target that exits on its own
-shortly after the OEP terminates itself; all frozen-phase data is prefetched
-and read through Win32 APIs instead of Frida RPCs. If the target dies during
-the wait, a clear error is reported. After dumping, the produced PE entry point
-is corrected to the validated MSVC CRT entry stub when one can be uniquely
-located (unless `--force_oep` is given).
+With `poll` and `hook`, the thread that reached the OEP is suspended right
+away while the IAT candidate window is polled (up to ~10s) until the resolved
+import count stays unchanged for 3 consecutive samples (or the wait times
+out), and then the target process is frozen as a whole, so the frozen snapshot
+has resolved imports and the target can still be dumped before a target that
+exits on its own shortly after the OEP terminates itself; all frozen-phase
+data is prefetched and read through Win32 APIs instead of Frida RPCs. If the
+target dies during the wait, a clear error is reported. After dumping, the
+produced PE entry point is corrected to the validated MSVC CRT entry stub when
+one can be uniquely located (unless `--force_oep` is given).
