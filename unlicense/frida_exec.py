@@ -161,6 +161,28 @@ class FridaProcessController(ProcessController):
         module_ranges = _enumerate_modules(self.pid)
         by_name: Dict[Tuple[str, str], int] = {}
         by_short_name: Dict[str, int] = {}
+        self._cache_exports(exports, module_ranges, by_name, by_short_name)
+        # The bulk enumeration excludes the main module, and the frozen code
+        # also resolves kernel32 exports by name (e.g. ExitProcess in
+        # _unwrap_iat). Fetch all modules' exports and explicitly resolve the
+        # known kernel32 lookup while the target is still alive.
+        all_exports = self._fetch_exported_functions("")
+        self._cache_exports(all_exports, module_ranges, by_name, by_short_name)
+        exit_process_addr = self._frida_rpc.find_export_by_name(
+            "kernel32.dll", "ExitProcess")
+        if exit_process_addr is not None:
+            address = int(exit_process_addr, 16)
+            by_name.setdefault(("kernel32.dll", "exitprocess"), address)
+            by_short_name.setdefault("exitprocess", address)
+        self._export_by_name_cache = by_name
+        self._export_by_short_name_cache = by_short_name
+
+    @staticmethod
+    def _cache_exports(exports: Dict[int, Dict[str, Any]],
+                       module_ranges: List[Tuple[str, int, int]],
+                       by_name: Dict[Tuple[str, str],
+                                     int], by_short_name: Dict[str,
+                                                               int]) -> None:
         for address, export in exports.items():
             name = export.get("name")
             if not isinstance(name, str):
@@ -171,10 +193,15 @@ class FridaProcessController(ProcessController):
                                        address)
                     break
             by_short_name.setdefault(name.lower(), address)
-        self._export_by_name_cache = by_name
-        self._export_by_short_name_cache = by_short_name
+
+    def _require_not_frozen(self, method: str, detail: str = "") -> None:
+        if self._frozen:
+            suffix = f" {detail}" if detail else ""
+            raise RuntimeError("cannot use frida RPC while process is frozen "
+                               f"({method}{suffix})")
 
     def find_module_by_address(self, address: int) -> Optional[Dict[str, Any]]:
+        self._require_not_frozen("find_module_by_address", hex(address))
         value: Optional[Dict[str,
                              Any]] = self._frida_rpc.find_module_by_address(
                                  hex(address))
@@ -207,6 +234,8 @@ class FridaProcessController(ProcessController):
                     export_name.lower())
             if address is not None:
                 return address
+        self._require_not_frozen("find_export_by_name",
+                                 f"{module_name}!{export_name}")
         export_address: Optional[str] = self._frida_rpc.find_export_by_name(
             module_name, export_name)
         if export_address is None:
@@ -214,6 +243,7 @@ class FridaProcessController(ProcessController):
         return int(export_address, 16)
 
     def enumerate_modules(self) -> List[str]:
+        self._require_not_frozen("enumerate_modules")
         value: List[str] = self._frida_rpc.enumerate_modules()
         return value
 
@@ -249,10 +279,15 @@ class FridaProcessController(ProcessController):
                 address = max(next_address, address + self.page_size)
         return ranges
 
-    def _fetch_exported_functions(self) -> Dict[int, Dict[str, Any]]:
-        value: List[Dict[str,
-                         Any]] = self._frida_rpc.enumerate_exported_functions(
-                             self.main_module_name)
+    def _fetch_exported_functions(
+        self,
+        excluded_module_name: Optional[str] = None
+    ) -> Dict[int, Dict[str, Any]]:
+        self._require_not_frozen("enumerate_exported_functions")
+        excluded = (self.main_module_name
+                    if excluded_module_name is None else excluded_module_name)
+        value: List[Dict[
+            str, Any]] = self._frida_rpc.enumerate_exported_functions(excluded)
         return {int(e["address"], 16): e for e in value}
 
     def enumerate_exported_functions(self,
@@ -263,6 +298,7 @@ class FridaProcessController(ProcessController):
         return self._exported_functions_cache
 
     def allocate_process_memory(self, size: int, near: int) -> int:
+        self._require_not_frozen("allocate_process_memory")
         buffer_addr = self._frida_rpc.allocate_process_memory(size, near)
         return int(buffer_addr, 16)
 
@@ -336,6 +372,7 @@ class FridaProcessController(ProcessController):
         if self._oep_watcher is not None:
             self._oep_watcher.stop()
         else:
+            self._require_not_frozen("notify_dumping_finished")
             self._frida_rpc.notify_dumping_finished()
         # The target has been resumed by the caller, so the native teardown
         # below runs against a live process.

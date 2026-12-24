@@ -140,6 +140,7 @@ def run_unlicense(
                 process_controller.preload_frida_data()
                 oep_polling.suspend_process(process_controller.pid)
                 process_frozen = True
+                process_controller.set_frozen(True)
                 LOG.info("Process frozen at OEP")
             winlicense3.fix_and_dump_pe(process_controller, pe_to_dump,
                                         dumped_image_base, dumped_oep,
@@ -148,6 +149,7 @@ def run_unlicense(
         if process_frozen:
             try:
                 oep_polling.resume_process(process_controller.pid)
+                process_controller.set_frozen(False)
             except OSError:
                 LOG.warning("Failed to resume the target process")
         # Try to kill the process on exit

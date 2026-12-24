@@ -38,6 +38,7 @@ class ProcessController(abc.ABC):
         self.pointer_size = pointer_size
         self.page_size = page_size
         self._main_module_ranges: Optional[List[MemoryRange]] = None
+        self._frozen = False
 
     @abc.abstractmethod
     def find_module_by_address(self, address: int) -> Optional[Dict[str, Any]]:
@@ -96,6 +97,13 @@ class ProcessController(abc.ABC):
     @abc.abstractmethod
     def terminate_process(self) -> None:
         raise NotImplementedError
+
+    def set_frozen(self, frozen: bool) -> None:
+        """
+        Track whether the target process is frozen, so RPC-based operations
+        can fail fast instead of waiting forever on a suspended process.
+        """
+        self._frozen = frozen
 
     def preload_frida_data(self) -> None:
         """

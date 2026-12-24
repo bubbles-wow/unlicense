@@ -6,6 +6,7 @@
 - In `poll` mode, the whole target process is now frozen once the OEP is reached and all memory reads, writes, protection changes, range lookups and module enumeration during dumping go through Win32 APIs (ReadProcessMemory/WriteProcessMemory/VirtualProtectEx/VirtualQueryEx), so the dump no longer depends on Frida RPCs on a suspended process
 
 ### Fixed
+- In `poll` mode, module exports (including `kernel32.dll`) are now prefetched before freezing the target, and any unexpected Frida RPC on a frozen process fails fast instead of deadlocking, fixing the missing export lookup (e.g. `kernel32.dll!ExitProcess`) that hung the IAT unwrapping
 - The IAT search now sizes the detected IAT window from the validated slot count instead of the remaining section size, avoiding oversized read/write-back windows for Themida/Winlicense 3.x
 - The `poll` OEP strategy now suspends the thread that reached the OEP until dumping finishes, so the target stops initializing
 - Report a clear error when writing the fixed IAT after the Frida script was destroyed, and log the Frida session detach reason
